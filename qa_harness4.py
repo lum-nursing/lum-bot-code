@@ -207,7 +207,9 @@ async def main():
 
     # ---- 7) branding ----
     check("welcome credits developer", "محمد رمضان" in bot.WELCOME)
-    check("welcome has username", "@M_R_G01" in bot.WELCOME)
+    check("welcome has username (markdown-escaped)",
+          "@M_R_G01" in bot.WELCOME.replace("\\_", "_"),
+          bot.WELCOME[-120:])
 
     # ---- 8) standalone Google translate button (tg 30781215) ----
     home_kb = bot.home_keyboard()
