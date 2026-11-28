@@ -853,4 +853,48 @@ def _libsrch():
 
 _libsrch()
 
+
+def _printpdf():
+    print("===== printpdf (spec 14: printable exam PDF) =====")
+    cid = "c1"
+    if not any(d.get("course") == cid for d in bot.ENGINE.docs):
+        print("skip: no c1 chunks")
+        return
+    uid = 555999
+
+    class FM:
+        def __init__(self):
+            self.docs = []
+            self.replies = []
+
+        async def reply_text(self, t, **k):
+            self.replies.append(t)
+
+        async def reply_document(self, fh, filename=None, caption=None, **k):
+            self.docs.append((filename, caption, fh.read()))
+
+    m = FM()
+    asyncio.run(bot.make_printable_quiz(m, cid, uid, n=5, with_key=True))
+    check("pdf produced", bool(m.docs), str(m.replies)[:100])
+    if m.docs:
+        fn, cap, data = m.docs[0]
+        check("exam filename", fn.startswith("exam-"))
+        check("caption mentions key", "مفتاح" in cap)
+        import fitz
+        d = fitz.open(stream=data, filetype="pdf")
+        check("has questions+key pages", d.page_count >= 2, str(d.page_count))
+        d.close()
+    # settings keyboard
+    u = bot.user_rec(uid)
+    txt, kb = bot.print_settings_text_kb(u, cid)
+    flat = [b.callback_data for row in kb.inline_keyboard for b in row]
+    check("settings kb", "m:print2:c1:10" in flat and "m:print2:c1:20" in flat
+          and "m:printkey:c1" in flat, str(flat))
+    check("key default on", "مع مفتاح" in " ".join(
+        b.text for row in kb.inline_keyboard for b in row))
+    print("===== printpdf: done =====")
+
+
+_printpdf()
+
 sys.exit(FAIL[0])

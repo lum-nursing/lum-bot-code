@@ -1171,10 +1171,25 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             f"📑 الملف من صفحة {pages[0]} لـ {pages[-1]}.\nاكتب الصفحات اللي عايز تلخصها (مثال: 10-15 أو 3,7):")
         return
 
+    if data.startswith("m:printkey:"):
+        cid = data.split(":", 2)[2]
+        u["print_key"] = not u.get("print_key", True)
+        save_state()
+        txt, kb = print_settings_text_kb(u, cid)
+        await q.edit_message_text(txt, parse_mode="Markdown", reply_markup=kb)
+        return
+
+    if data.startswith("m:print2:"):
+        _, _, cid, n_s = data.split(":")
+        await q.edit_message_text("⏳ جاري بناء الامتحان...")
+        await make_printable_quiz(q.message, cid, uid, n=int(n_s),
+                                  with_key=u.get("print_key", True))
+        return
+
     if data.startswith("m:print:"):
         cid = data.split(":", 2)[2]
-        await q.edit_message_text("بجهز كويز للطباعة… ⏳")
-        await make_printable_quiz(q.message, cid, uid)
+        txt, kb = print_settings_text_kb(u, cid)
+        await q.edit_message_text(txt, parse_mode="Markdown", reply_markup=kb)
         return
 
     if data.startswith("m:prof:"):
@@ -2091,19 +2106,32 @@ async def make_study_plan(msg, cid, uid, days, exam_subject, thinking=None):
         await msg.reply_text("حصلت مشكلة 😕 جرّب تاني.")
 
 
-async def make_printable_quiz(msg, cid, uid):
+def print_settings_text_kb(u, cid):
+    course = course_by_id(cid)
+    key_lbl = "✅ مع مفتاح إجابات" if u.get("print_key", True) else "❌ بدون مفتاح"
+    txt = (f"🖨 *امتحان للطباعة - {md_escape(course['name'] if course else '')}*\n"
+           "اختار عدد الأسئلة، ومفتاح الإجابات لو عايزه.")
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("10 أسئلة", callback_data=f"m:print2:{cid}:10"),
+         InlineKeyboardButton("20 سؤال", callback_data=f"m:print2:{cid}:20")],
+        [InlineKeyboardButton(key_lbl, callback_data=f"m:printkey:{cid}")],
+        [InlineKeyboardButton("⬅️ المادة", callback_data=f"c:{cid}")]])
+    return txt, kb
+
+
+async def make_printable_quiz(msg, cid, uid, n=10, with_key=True):
     course = course_by_id(cid)
     chunks = pick_quiz_chunks(cid, n=14)
     questions = []
     if llm.available(CFG) and llm_quota_ok(uid):
         try:
-            questions = llm.make_quiz(chunks, course["name"], CFG, n=10)
+            questions = llm.make_quiz(chunks, course["name"], CFG, n=n)
             if questions:
                 llm_quota_bump(uid)
         except Exception as e:
             log.warning("printable quiz llm failed: %s", e)
     if not questions:
-        questions = quiz_engine.generate_quiz(chunks, n=10)
+        questions = quiz_engine.generate_quiz(chunks, n=n)
     if not questions:
         await msg.reply_text("مش قادر أطلّع كويز دلوقتي 😕")
         return
@@ -2119,17 +2147,28 @@ async def make_printable_quiz(msg, cid, uid):
             except ImportError:
                 return s
 
-        page = doc.new_page()
-        y = 60
+        def new_page():
+            pg = doc.new_page()
+            pg.insert_text((60, 40), shape(f"LUM Nursing - امتحان {course['name']}"),
+                           fontsize=12)
+            pg.insert_text((60, 825), shape(f"صفحة {doc.page_count}"), fontsize=9)
+            return pg
+
+        page = new_page()
+        y = 70
 
         def new_page_if_needed(h=24):
             nonlocal page, y
             if y > 770:
-                page = doc.new_page()
-                y = 60
+                page = new_page()
+                y = 70
 
-        page.insert_text((60, y), shape(f"LUM Nursing - كويز {course['name']}"),
-                         fontsize=14); y += 30
+        page.insert_text((60, y), shape("الاسم: ...............................    "
+                                        "التاريخ: .... / .... / ........"), fontsize=11); y += 18
+        page.insert_text((60, y), shape(f"عدد الأسئلة: {len(questions)}    "
+                                        f"الزمن المقترح: {len(questions) * 2} دقيقة    "
+                                        f"الدرجة: ....... / {len(questions)}"),
+                         fontsize=11); y += 28
         letters = "ABCD"
         for i, qq in enumerate(questions, 1):
             new_page_if_needed(90)
@@ -2139,21 +2178,23 @@ async def make_printable_quiz(msg, cid, uid):
                 page.insert_text((75, y), shape(f"{letters[j]}) {str(opt)[:80]}"),
                                  fontsize=10); y += 14
             y += 8
-        page = doc.new_page(); y = 60
-        page.insert_text((60, y), shape("مفتاح الإجابات"), fontsize=13); y += 25
-        for i, qq in enumerate(questions, 1):
-            new_page_if_needed()
-            pg = f" (ص {qq['page']})" if qq.get("page") else ""
-            page.insert_text((60, y),
-                             shape(f"{i}. {letters[qq['answer']]}{pg} - {str(qq.get('explain',''))[:60]}"),
-                             fontsize=10); y += 15
+        if with_key:
+            page = new_page(); y = 70
+            page.insert_text((60, y), shape("مفتاح الإجابات"), fontsize=13); y += 25
+            for i, qq in enumerate(questions, 1):
+                new_page_if_needed()
+                pg = f" (ص {qq['page']})" if qq.get("page") else ""
+                page.insert_text((60, y),
+                                 shape(f"{i}. {letters[qq['answer']]}{pg} - {str(qq.get('explain',''))[:60]}"),
+                                 fontsize=10); y += 15
         out = os.path.join(TMP_DIR, f"quiz_{cid}.pdf")
         doc.save(out)
         doc.close()
         with open(out, "rb") as fh:
             await msg.reply_document(
-                fh, filename=f"quiz-{course['name'][:20]}.pdf",
-                caption=f"🖨 كويز للطباعة - {len(questions)} سؤال + مفتاح الإجابات في الآخر")
+                fh, filename=f"exam-{course['name'][:20]}.pdf",
+                caption=(f"🖨 امتحان {course['name']} - {len(questions)} سؤال"
+                         + (" + مفتاح الإجابات في الآخر" if with_key else " بدون مفتاح إجابات")))
     except Exception as e:
         log.warning("printable quiz build failed: %s", e)
         await msg.reply_text("حصلت مشكلة في بناء الـ PDF 😕")
