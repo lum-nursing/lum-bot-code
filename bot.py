@@ -449,8 +449,9 @@ def settings_keyboard(u):
         [InlineKeyboardButton(f"📏 مستوى الشرح: {exp}", callback_data="set:exp")],
         [InlineKeyboardButton(f"🌐 اللغة: {LANG_MODES.get(lang, lang)}", callback_data="set:lang")],
         [InlineKeyboardButton(f"📝 عدد أسئلة الكويز: {qn}", callback_data="set:qn")],
-        [InlineKeyboardButton("⏰ تنبيهات الامتحانات: " + ("شغالة ✅" if ntf else "مقفولة 🔕"),
+        [InlineKeyboardButton("🔔 الإشعارات: " + ("شغالة ✅" if ntf else "مقفولة 🔕"),
                               callback_data="set:ntf")],
+        [InlineKeyboardButton("⚙️ تخصيص الإشعارات (النوع والوقت)", callback_data="ntf:cfg")],
         [InlineKeyboardButton("⬅️ الرئيسية", callback_data="home")]])
 
 
@@ -469,6 +470,54 @@ def cycle_settings(u, key):
     elif key == "ntf":
         s["ntf"] = not s.get("ntf", True)
     save_state()
+
+
+NTF_TYPES = [("exams", "⏳ تنبيهات الامتحانات"),
+             ("plan", "📅 خطة مذاكرة اليوم"),
+             ("flash", "🃏 مراجعة الفلاش كاردز"),
+             ("weekly", "📊 التقرير الأسبوعي")]
+NTF_HOURS = [7, 9, 12, 16, 19, 21]
+
+
+def ntf_on(u, kind):
+    """Per-type notification gate on top of the master ntf toggle."""
+    s = get_settings(u)
+    if not s.get("ntf", True):
+        return False
+    return s.get("ntf_types", {}).get(kind, True)
+
+
+def ntf_hour(u):
+    try:
+        return int(get_settings(u).get("ntf_hour", 9))
+    except (TypeError, ValueError):
+        return 9
+
+
+def toggle_ntf_type(u, kind):
+    t = get_settings(u).setdefault("ntf_types", {})
+    t[kind] = not t.get(kind, True)
+    save_state()
+
+
+def cycle_ntf_hour(u):
+    s = get_settings(u)
+    cur = ntf_hour(u)
+    s["ntf_hour"] = NTF_HOURS[(NTF_HOURS.index(cur) + 1) % len(NTF_HOURS)] \
+        if cur in NTF_HOURS else 9
+    save_state()
+
+
+def ntf_keyboard(u):
+    rows = []
+    for key, name in NTF_TYPES:
+        rows.append([InlineKeyboardButton(
+            name + (": ✅" if ntf_on(u, key) else ": 🔕"),
+            callback_data=f"ntf:t:{key}")])
+    rows.append([InlineKeyboardButton(
+        f"🕘 وقت التنبيه اليومي: {ntf_hour(u)}:00", callback_data="ntf:hour")])
+    rows.append([InlineKeyboardButton("⬅️ الإعدادات", callback_data="settings")])
+    return InlineKeyboardMarkup(rows)
 
 
 def mode_keyboard(cid):
@@ -684,6 +733,24 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         cycle_settings(u, data.split(":", 1)[1])
         await q.edit_message_text("⚙️ اتحفظت ✅ إعداداتك:",
                                   reply_markup=settings_keyboard(u))
+        return
+
+    if data == "ntf:cfg":
+        await q.edit_message_text(
+            "🔔 خصّص إشعاراتك: شغّل أو قفل كل نوع، واختار وقت التنبيه اليومي.",
+            reply_markup=ntf_keyboard(u))
+        return
+
+    if data.startswith("ntf:t:"):
+        toggle_ntf_type(u, data.split(":", 2)[2])
+        await q.edit_message_text("🔔 اتحفظت ✅ خصّص إشعاراتك:",
+                                  reply_markup=ntf_keyboard(u))
+        return
+
+    if data == "ntf:hour":
+        cycle_ntf_hour(u)
+        await q.edit_message_text("🔔 اتحفظت ✅ خصّص إشعاراتك:",
+                                  reply_markup=ntf_keyboard(u))
         return
 
     if data == "exams":
@@ -1912,7 +1979,7 @@ async def weekly_report_job(ctx):
     now = int(time.time())
     changed = False
     for uid_str, u in list(STATE.get("users", {}).items()):
-        if not get_settings(u).get("ntf", True):
+        if not ntf_on(u, "weekly"):
             continue
         prof = (u.get("profile") or {}).values()
         decks = (u.get("decks") or {}).values()
@@ -1960,30 +2027,36 @@ async def weekly_report_job(ctx):
 
 
 async def exam_reminder_job(ctx):
-    """Daily 9 AM Cairo: remind at 7/3/1/0 days before each registered exam."""
+    """Hourly dispatcher: fires each user's daily notifications at their
+    chosen hour (default 9): exam reminders, plan nudge, flashcard-due nudge.
+    Each piece is gated by its per-type toggle and sends at most once a day."""
     today = date.today()
+    hr = datetime.now(CAIRO).hour
     changed = False
     for uid_str, u in list(STATE.get("users", {}).items()):
         if not get_settings(u).get("ntf", True):
             continue
-        for ex in u.get("exams", []):
-            try:
-                d = datetime.strptime(ex["date"], "%Y-%m-%d").date()
-            except (ValueError, KeyError):
-                continue
-            left = (d - today).days
-            if left in (7, 3, 1, 0) and ex.get("last_rem") != today.isoformat():
+        if ntf_hour(u) != hr:
+            continue
+        if ntf_on(u, "exams"):
+            for ex in u.get("exams", []):
                 try:
-                    await ctx.bot.send_message(
-                        int(uid_str),
-                        reminder_text(ex["subject"], left, ex["date"]),
-                        parse_mode="Markdown")
-                    ex["last_rem"] = today.isoformat()
-                    changed = True
-                except Exception as e:
-                    log.warning("exam reminder to %s failed: %s", uid_str, e)
+                    d = datetime.strptime(ex["date"], "%Y-%m-%d").date()
+                except (ValueError, KeyError):
+                    continue
+                left = (d - today).days
+                if left in (7, 3, 1, 0) and ex.get("last_rem") != today.isoformat():
+                    try:
+                        await ctx.bot.send_message(
+                            int(uid_str),
+                            reminder_text(ex["subject"], left, ex["date"]),
+                            parse_mode="Markdown")
+                        ex["last_rem"] = today.isoformat()
+                        changed = True
+                    except Exception as e:
+                        log.warning("exam reminder to %s failed: %s", uid_str, e)
         p = u.get("plan")
-        if (p and p.get("day", 1) <= p.get("days", 0)
+        if (ntf_on(u, "plan") and p and p.get("day", 1) <= p.get("days", 0)
                 and p.get("last_nudge") != today.isoformat()):
             try:
                 cname = (course_by_id(p["course"]) or {}).get("name", "")
@@ -1995,6 +2068,19 @@ async def exam_reminder_job(ctx):
                 changed = True
             except Exception as e:
                 log.warning("plan nudge to %s failed: %s", uid_str, e)
+        if ntf_on(u, "flash") and u.get("last_flash_ntf") != today.isoformat():
+            due_total = sum(deck_due_count(u, cid) for cid in (u.get("decks") or {}))
+            if due_total:
+                try:
+                    await ctx.bot.send_message(
+                        int(uid_str),
+                        f"🃏 عندك {due_total} كارت فلاش مستحق المراجعة النهاردة - 5 دقايق ويخلصوا 💪",
+                        reply_markup=InlineKeyboardMarkup([[
+                            InlineKeyboardButton("🃏 ابدأ المراجعة", callback_data="flash")]]))
+                    u["last_flash_ntf"] = today.isoformat()
+                    changed = True
+                except Exception as e:
+                    log.warning("flash nudge to %s failed: %s", uid_str, e)
     if changed:
         save_state()
 
@@ -2702,7 +2788,10 @@ def main():
                                    _heartbeat), group=100)
     app.add_handler(CallbackQueryHandler(_heartbeat), group=100)
     if app.job_queue:
-        app.job_queue.run_daily(exam_reminder_job, time=dtime(9, 0, tzinfo=CAIRO))
+        _now = datetime.now(CAIRO)
+        _to_next_hour = 3600 - (_now.minute * 60 + _now.second) + 5
+        app.job_queue.run_repeating(exam_reminder_job, interval=3600,
+                                    first=_to_next_hour)
         app.job_queue.run_daily(weekly_report_job, time=dtime(19, 0, tzinfo=CAIRO))
         app.job_queue.run_repeating(hf_backup_job, interval=600, first=120)
         log.info("exam reminder job scheduled (9:00 Cairo) + hf backup every 10 min")

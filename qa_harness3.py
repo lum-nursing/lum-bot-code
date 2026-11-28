@@ -554,6 +554,7 @@ def _planflow():
         u = bot.user_rec(uid)
         u["plan"] = {"course": "c1", "days": 5, "subject": None, "day": 3, "ts": 1}
         u["exams"] = []
+        u["settings"] = {"ntf_hour": bot.datetime.now(bot.CAIRO).hour}
         bot.save_state()
         ctx = _t.SimpleNamespace(bot=FakeBot())
         await bot.exam_reminder_job(ctx)
@@ -635,5 +636,89 @@ def _convchat():
 
 
 _convchat()
+
+
+def _ntfcfg():
+    print("===== ntfcfg (spec 21: notification customization) =====")
+    uid = 555777
+    u = bot.user_rec(uid)
+    u["settings"] = {}
+    u["exams"] = []
+    u.pop("plan", None)
+    u.pop("decks", None)
+    u.pop("last_flash_ntf", None)
+    # defaults
+    check("master on by default", bot.ntf_on(u, "exams") and bot.ntf_on(u, "plan")
+          and bot.ntf_on(u, "flash") and bot.ntf_on(u, "weekly"))
+    check("default hour 9", bot.ntf_hour(u) == 9)
+    # master gate wins
+    bot.cycle_settings(u, "ntf")
+    check("master off gates all", not bot.ntf_on(u, "exams") and not bot.ntf_on(u, "plan"))
+    kb = bot.settings_keyboard(u)
+    labels = " ".join(b.text for row in kb.inline_keyboard for b in row)
+    check("settings shows master off", "مقفولة" in labels)
+    bot.cycle_settings(u, "ntf")
+    check("master back on", bot.ntf_on(u, "exams"))
+    # per-type toggle
+    bot.toggle_ntf_type(u, "flash")
+    check("flash toggled off", not bot.ntf_on(u, "flash") and bot.ntf_on(u, "plan"))
+    bot.toggle_ntf_type(u, "flash")
+    # hour cycle
+    bot.cycle_ntf_hour(u)
+    check("hour cycled", bot.ntf_hour(u) == 12)
+    bot.get_settings(u)["ntf_hour"] = 9
+    # keyboard renders
+    kb2 = bot.ntf_keyboard(u)
+    labels2 = " ".join(b.text for row in kb2.inline_keyboard for b in row)
+    check("ntf kb shows types+hour", "التقرير الأسبوعي" in labels2 and "9:00" in labels2)
+    # flash nudge: due card + hour match sends once, type-off suppresses
+    u["decks"] = {"c1": [{"q": "x", "a": "y", "reps": 2, "due": "2026-11-27"}]}
+    u["settings"]["ntf_hour"] = bot.datetime.now(bot.CAIRO).hour
+    bot.save_state()
+    sent = []
+    class FB:
+        async def send_message(self, chat_id, text, **kw):
+            sent.append((chat_id, text))
+    ctx = _t.SimpleNamespace(bot=FB())
+    asyncio.run(bot.exam_reminder_job(ctx))
+    check("flash nudge sent", any("كارت فلاش" in t for _, t in sent), str(sent)[:120])
+    asyncio.run(bot.exam_reminder_job(ctx))
+    check("flash nudge once a day", len([1 for _, t in sent if "كارت فلاش" in t]) == 1)
+    u.pop("last_flash_ntf", None)
+    bot.toggle_ntf_type(u, "flash")
+    bot.save_state()
+    sent.clear()
+    asyncio.run(bot.exam_reminder_job(ctx))
+    check("flash type off suppresses", not sent)
+    # hour mismatch: nothing sent
+    u2 = bot.user_rec(555778)
+    u2["settings"] = {"ntf_hour": (bot.datetime.now(bot.CAIRO).hour + 5) % 24}
+    u2["decks"] = {"c1": [{"q": "x", "a": "y", "reps": 2, "due": "2026-11-27"}]}
+    u2.pop("last_flash_ntf", None)
+    bot.save_state()
+    sent.clear()
+    asyncio.run(bot.exam_reminder_job(ctx))
+    check("hour mismatch sends nothing", not sent)
+    # weekly type gate
+    u3 = bot.user_rec(555779)
+    u3["settings"] = {"ntf_types": {"weekly": False}}
+    u3["profile"] = {"c1": {"asked": 5, "q_total": 4, "q_right": 3, "quizzes": 1}}
+    u3["weekly_snap"] = {"asked": 0, "q_total": 0, "q_right": 0, "quizzes": 0, "flash": 0}
+    u3["last_weekly"] = 1
+    bot.save_state()
+    sent.clear()
+    asyncio.run(bot.weekly_report_job(ctx))
+    check("weekly type off suppresses", not any(c == 555779 for c, _ in sent))
+    # restore
+    for x in (555777, 555778, 555779):
+        ux = bot.user_rec(x)
+        ux["settings"] = {}
+        ux.pop("decks", None)
+        ux.pop("last_flash_ntf", None)
+    bot.save_state()
+    print("===== ntfcfg: done =====")
+
+
+_ntfcfg()
 
 sys.exit(FAIL[0])
