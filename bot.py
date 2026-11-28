@@ -977,8 +977,61 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if entry and os.path.exists(entry["path"]):
             with open(entry["path"], "rb") as fh:
                 await q.message.reply_document(fh, filename=entry["name"])
+            entry["downloads"] = entry.get("downloads", 0) + 1
+            save_lib()
+            await q.message.reply_text(
+                "الملف عجبك؟ قيّمه عشان باقي الدفعة تعرف الكويس من الوحش 👇",
+                reply_markup=InlineKeyboardMarkup([[
+                    InlineKeyboardButton("👍 كويس", callback_data=f"lib:rate:{fid}:up"),
+                    InlineKeyboardButton("👎 مش كويس", callback_data=f"lib:rate:{fid}:down"),
+                    InlineKeyboardButton("🚩 إبلاغ", callback_data=f"lib:rep:{fid}")]]))
         else:
             await q.answer("الملف مش متاح دلوقتي", show_alert=True)
+        return
+
+    if data.startswith("lib:rate:"):
+        _, _, fid_s, vote = data.split(":")
+        fid = int(fid_s)
+        entry = next((f for f in LIB["files"] if f["id"] == fid and f["status"] == "approved"), None)
+        if not entry:
+            await q.answer("الملف مش متاح", show_alert=True)
+            return
+        voters = entry.setdefault("voters", {})
+        prev = voters.get(str(uid))
+        if prev == vote:
+            await q.answer("انت مقيّمه قبل كده 👌")
+            return
+        if prev:
+            entry[prev] = max(0, entry.get(prev, 1) - 1)
+        voters[str(uid)] = vote
+        entry[vote] = entry.get(vote, 0) + 1
+        save_lib()
+        await q.answer(f"سجلنا تقييمك {'👍' if vote == 'up' else '👎'} شكرًا!")
+        return
+
+    if data.startswith("lib:rep:"):
+        fid = int(data.split(":")[3] if data.count(":") == 3 else data.split(":")[2])
+        entry = next((f for f in LIB["files"] if f["id"] == fid and f["status"] == "approved"), None)
+        if not entry:
+            await q.answer("الملف مش متاح", show_alert=True)
+            return
+        reporters = entry.setdefault("reporters", [])
+        if uid in reporters:
+            await q.answer("بلاغك وصل قبل كده ✅")
+            return
+        reporters.append(uid)
+        entry["reports"] = entry.get("reports", 0) + 1
+        save_lib()
+        await q.answer("وصل بلاغك للأدمن ✅ هيتمراجع.")
+        for aid in set(STATE.get("admins", []) + CFG.get("admin_ids", [])):
+            try:
+                await ctx.bot.send_message(
+                    aid,
+                    f"🚩 بلاغ جديد على ملف المكتبة:\n{entry['name']}\n"
+                    f"عدد البلاغات: {entry['reports']} | 👍{entry.get('up', 0)} 👎{entry.get('down', 0)}\n"
+                    "راجعه من /admin أو من المكتبة.")
+            except Exception as e:
+                log.warning("report notify to %s failed: %s", aid, e)
         return
 
     if data.startswith("lib:ok:") or data.startswith("lib:no:"):
@@ -1050,7 +1103,12 @@ async def show_library(msg, uid, edit=None):
         text_lines.append("")
         for f in approved[-25:]:
             mark = " 📚" if f.get("indexed") else ""
-            text_lines.append(f"• {md_escape(f['name'])}{mark} ({fmt_size(f['size'])}) - {md_escape(f['by'])}")
+            votes = ""
+            if f.get("up") or f.get("down"):
+                votes = f" 👍{f.get('up', 0)}👎{f.get('down', 0)}"
+            if f.get("reports"):
+                votes += f" 🚩{f['reports']}"
+            text_lines.append(f"• {md_escape(f['name'])}{mark} ({fmt_size(f['size'])}){votes} - {md_escape(f['by'])}")
             rows.append([InlineKeyboardButton(f"⬇️ {f['name'][:40]}", callback_data=f"lib:get:{f['id']}")])
     rows.append([InlineKeyboardButton("⬆️ ارفع ملف", callback_data="lib:up")])
     rows.append([InlineKeyboardButton("⬅️ الرئيسية", callback_data="home")])

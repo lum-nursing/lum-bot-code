@@ -223,4 +223,60 @@ def _settings():
 
 _settings()
 
+
+# --- library rating/report (appended 4:33) ---
+def _librate():
+    def chk(name, cond, detail=""):
+        if cond: PASS[0] += 1; print("PASS", name)
+        else: FAIL[0] += 1; print("FAIL:", name, "|", detail)
+    entry = {"id": 999, "name": "t.pdf", "status": "approved", "path": "/nonexistent",
+             "by": "x", "size": 1}
+    bot.LIB["files"].append(entry)
+    _orig_admins = list(bot.STATE.get("admins", []))
+    import asyncio, types as _t
+    class Q:
+        def __init__(self, data, uid):
+            self.data = data
+            self.answers = []
+            self.edits = []
+            self.message = _t.SimpleNamespace(reply_document=None)
+            async def rd(fh, filename=None): pass
+            self.message.reply_document = rd
+        async def answer(self, t="", show_alert=False): self.answers.append(t)
+    async def go():
+        for vote, uid in (("up", 1), ("up", 2), ("down", 3)):
+            q = Q(f"lib:rate:999:{vote}", uid)
+            upd = _t.SimpleNamespace(callback_query=q,
+                                     effective_user=_t.SimpleNamespace(id=uid, full_name="x"))
+            await bot.on_button(upd, _t.SimpleNamespace())
+        chk("votes counted", entry.get("up") == 2 and entry.get("down") == 1, str(entry))
+        q = Q("lib:rate:999:up", 1)
+        upd = _t.SimpleNamespace(callback_query=q, effective_user=_t.SimpleNamespace(id=1, full_name="x"))
+        await bot.on_button(upd, _t.SimpleNamespace())
+        chk("double vote blocked", entry.get("up") == 2 and "قبل كده" in q.answers[-1], str(q.answers))
+        q = Q("lib:rate:999:down", 1)
+        upd = _t.SimpleNamespace(callback_query=q, effective_user=_t.SimpleNamespace(id=1, full_name="x"))
+        await bot.on_button(upd, _t.SimpleNamespace())
+        chk("vote change moves count", entry.get("up") == 1 and entry.get("down") == 2, str(entry))
+        sent = []
+        class FakeBot:
+            async def send_message(self, aid, text): sent.append((aid, text))
+        bot.STATE["admins"] = [555]
+        q = Q("lib:rep:999", 9)
+        upd = _t.SimpleNamespace(callback_query=q, effective_user=_t.SimpleNamespace(id=9, full_name="x"))
+        await bot.on_button(upd, _t.SimpleNamespace(bot=FakeBot()))
+        chk("report counted", entry.get("reports") == 1, str(entry.get("reports")))
+        chk("admin notified", len(sent) == 1 and sent[0][0] == 555, str(sent))
+        q = Q("lib:rep:999", 9)
+        upd = _t.SimpleNamespace(callback_query=q, effective_user=_t.SimpleNamespace(id=9, full_name="x"))
+        await bot.on_button(upd, _t.SimpleNamespace(bot=FakeBot()))
+        chk("double report blocked", entry.get("reports") == 1, str(entry.get("reports")))
+    asyncio.run(go())
+    bot.LIB["files"] = [f for f in bot.LIB["files"] if f["id"] != 999]
+    bot.STATE["admins"] = _orig_admins
+    bot.save_lib(); bot.save_state()
+    print("===== librate: done =====")
+
+_librate()
+
 sys.exit(FAIL[0])
