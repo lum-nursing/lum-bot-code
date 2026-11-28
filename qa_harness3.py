@@ -442,4 +442,63 @@ def _voicebtns():
 
 _voicebtns()
 
+def _weeklyrep():
+    """QA for the weekly report job (spec: تقرير أسبوعي, no spam)."""
+    chk = check
+    uid = 777030
+    u = bot.user_rec(uid)
+    u["profile"] = {"c1": {"asked": 10, "quizzes": 2, "q_right": 7, "q_total": 10, "mistakes": []}}
+    u["decks"] = {"c1": [{"id": "x", "front": "a", "back": "b", "reps": 3, "due": "2026-11-28"}]}
+    u["errors"] = [{"stem": "s", "course": "c1", "type": "t", "times": 1, "ts": 1}]
+    u.pop("weekly_snap", None); u.pop("last_weekly", None)
+    bot.save_state()
+
+    sent = []
+    class FakeBot:
+        async def send_message(self, chat_id, text, **kw):
+            sent.append((chat_id, text))
+
+    async def go():
+        ctx = _t.SimpleNamespace(bot=FakeBot())
+        # first sight: seeds baseline, sends nothing
+        await bot.weekly_report_job(ctx)
+        chk("first sight seeds without sending", not sent and "weekly_snap" in bot.user_rec(uid))
+        # a week later with new activity -> sends one report
+        u = bot.user_rec(uid)
+        u["last_weekly"] -= 8 * 86400
+        u["profile"]["c1"]["asked"] += 5
+        u["profile"]["c1"]["q_total"] += 10
+        u["profile"]["c1"]["q_right"] += 8
+        u["profile"]["c1"]["quizzes"] += 2
+        u["decks"]["c1"][0]["reps"] += 4
+        bot.save_state()
+        await bot.weekly_report_job(ctx)
+        chk("report sent after active week", len(sent) == 1 and "تقريرك الأسبوعي" in sent[0][1], str(sent)[:120])
+        chk("report has accuracy", sent and "80%" in sent[0][1], sent[0][1][:200] if sent else "")
+        # same week again -> nothing new
+        await bot.weekly_report_job(ctx)
+        chk("no resend within 7 days", len(sent) == 1, str(len(sent)))
+        # quiet week -> no message
+        u = bot.user_rec(uid)
+        u["last_weekly"] -= 8 * 86400
+        bot.save_state()
+        await bot.weekly_report_job(ctx)
+        chk("quiet week sends nothing", len(sent) == 1, str(len(sent)))
+        # notifications off -> nothing even with activity
+        u = bot.user_rec(uid)
+        u["last_weekly"] -= 8 * 86400
+        u["profile"]["c1"]["asked"] += 9
+        u["settings"] = {"ntf": False}
+        bot.save_state()
+        await bot.weekly_report_job(ctx)
+        chk("ntf off suppresses report", len(sent) == 1, str(len(sent)))
+        u["settings"] = {}
+        bot.save_state()
+
+    asyncio.run(go())
+    print("===== weeklyrep: done =====")
+
+
+_weeklyrep()
+
 sys.exit(FAIL[0])

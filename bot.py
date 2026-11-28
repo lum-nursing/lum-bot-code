@@ -1711,6 +1711,60 @@ async def make_printable_quiz(msg, cid, uid):
         await msg.reply_text("حصلت مشكلة في بناء الـ PDF 😕")
 
 
+async def weekly_report_job(ctx):
+    """Weekly progress report (spec: تقرير أسبوعي). Only for students with
+    notifications on and real activity since the last report; never spams.
+    First sight of a user only seeds the baseline."""
+    now = int(time.time())
+    changed = False
+    for uid_str, u in list(STATE.get("users", {}).items()):
+        if not get_settings(u).get("ntf", True):
+            continue
+        prof = (u.get("profile") or {}).values()
+        decks = (u.get("decks") or {}).values()
+        totals = {
+            "asked": sum(p.get("asked", 0) for p in prof),
+            "q_total": sum(p.get("q_total", 0) for p in prof),
+            "q_right": sum(p.get("q_right", 0) for p in prof),
+            "quizzes": sum(p.get("quizzes", 0) for p in prof),
+            "flash": sum(c.get("reps", 0) for d in decks for c in d),
+        }
+        if "weekly_snap" not in u:
+            u["weekly_snap"] = dict(totals)
+            u["last_weekly"] = now
+            changed = True
+            continue
+        if now - u.get("last_weekly", 0) < 7 * 86400:
+            continue
+        snap = u["weekly_snap"]
+        d_asked = totals["asked"] - snap.get("asked", 0)
+        d_qtot = totals["q_total"] - snap.get("q_total", 0)
+        d_qright = totals["q_right"] - snap.get("q_right", 0)
+        d_quiz = totals["quizzes"] - snap.get("quizzes", 0)
+        d_flash = totals["flash"] - snap.get("flash", 0)
+        u["weekly_snap"] = dict(totals)
+        u["last_weekly"] = now
+        changed = True
+        if d_asked + d_qtot + d_flash <= 0:
+            continue  # quiet week: move the baseline, send nothing
+        acc = f"{round(100 * d_qright / d_qtot)}%" if d_qtot else "—"
+        n_err = len(u.get("errors") or [])
+        text = (f"📊 تقريرك الأسبوعي:\n"
+                f"• سألت {d_asked} سؤال\n"
+                f"• حليت {d_quiz} كويز ({d_qtot} سؤال، نسبة الصح {acc})\n"
+                f"• راجعت {d_flash} كارت فلاش\n")
+        if n_err:
+            text += (f"• عندك {n_err} نقطة غلطت فيها قبل كده - "
+                     f"اطلب «اختبرني من غلطاتي» واقفلها 💪\n")
+        text += "استمر، كل أسبوع أحسن من اللي قبله 🚀"
+        try:
+            await ctx.bot.send_message(int(uid_str), text)
+        except Exception as e:
+            log.warning("weekly report to %s failed: %s", uid_str, e)
+    if changed:
+        save_state()
+
+
 async def exam_reminder_job(ctx):
     """Daily 9 AM Cairo: remind at 7/3/1/0 days before each registered exam."""
     today = date.today()
@@ -2401,6 +2455,7 @@ def main():
     app.add_handler(CallbackQueryHandler(_heartbeat), group=100)
     if app.job_queue:
         app.job_queue.run_daily(exam_reminder_job, time=dtime(9, 0, tzinfo=CAIRO))
+        app.job_queue.run_daily(weekly_report_job, time=dtime(19, 0, tzinfo=CAIRO))
         app.job_queue.run_repeating(hf_backup_job, interval=600, first=120)
         log.info("exam reminder job scheduled (9:00 Cairo) + hf backup every 10 min")
     else:
