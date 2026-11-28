@@ -780,4 +780,77 @@ def _libmod():
 
 _libmod()
 
+
+def _libsrch():
+    print("===== libsrch (spec 19: library search) =====")
+    os.makedirs(bot.LIB_APPROVED, exist_ok=True)
+    seeds = [
+        {"id": 9911, "name": "ZZQA Anatomy lec 1.pdf", "by": "Ahmed", "date": "2026-11-20",
+         "downloads": 5, "up": 4, "down": 0, "status": "approved"},
+        {"id": 9912, "name": "ZZQA Physiology summary.pdf", "by": "Mona", "date": "2026-11-26",
+         "downloads": 12, "up": 7, "down": 1, "status": "approved"},
+        {"id": 9913, "name": "ZZQA Biochem notes.pdf", "by": "Sara", "date": "2026-11-24",
+         "downloads": 2, "up": 1, "down": 3, "status": "approved"},
+        {"id": 9914, "name": "ZZQA removed file.pdf", "by": "X", "date": "2026-11-27",
+         "status": "removed"},
+    ]
+    paths = []
+    bot.LIB["files"] = [f for f in bot.LIB["files"] if f["id"] not in (9911, 9912, 9913, 9914)]
+    for s in seeds:
+        p = os.path.join(bot.LIB_APPROVED, f"{s['id']}_x.txt")
+        with open(p, "w") as fh:
+            fh.write("x")
+        paths.append(p)
+        s.setdefault("downloads", 0)
+        s.setdefault("up", 0)
+        s.setdefault("down", 0)
+        s.update({"path": p, "by_id": 1, "size": 1, "indexed": False})
+    bot.LIB["files"].extend(seeds)
+    bot.save_lib()
+    # temp engine so lib_search content hits are isolated from the real index
+    import search_engine as _se
+    tmp_eng = _se.SearchEngine()
+    tmp_eng.add_doc("lib_9913", 2, 0, "cardiac output stroke volume heart rate physiology")
+    tmp_eng.add_doc("c1", 1, 0, "unrelated course doc about kidneys")
+    real_eng = bot.ENGINE
+    bot.ENGINE = tmp_eng
+    try:
+        # name search
+        r = bot.lib_search("zzqa anatomy")
+        check("name hit", [f["id"] for f in r] == [9911], str([f["id"] for f in r]))
+        # uploader search
+        r = bot.lib_search("mona")
+        check("uploader hit", [f["id"] for f in r] == [9912])
+        # removed files excluded
+        r = bot.lib_search("zzqa removed")
+        check("removed excluded", all(f["status"] == "approved" for f in r))
+        # content search maps lib_ course to file
+        r = bot.lib_search("cardiac output")
+        check("content hit", any(f["id"] == 9913 for f in r), str([f["id"] for f in r]))
+        # sorts
+        r = bot.lib_search("zzqa", "dl")
+        check("sort by downloads", r[0]["id"] == 9912, str([f["id"] for f in r]))
+        r = bot.lib_search("zzqa", "new")
+        check("sort by newest", r[0]["id"] == 9912, str([f["id"] for f in r]))
+        r = bot.lib_search("zzqa", "rate")
+        check("sort by rating", r[0]["id"] == 9912, str([f["id"] for f in r]))
+        # renderer
+        txt, kb, n = bot.lib_search_text_kb("zzqa")
+        flat = [b.callback_data for row in kb.inline_keyboard for b in row]
+        check("renderer", n == 3 and "lib:srt:dl" in flat and "lib:search" in flat, str(flat))
+        check("empty renders", "مفيش نتايج" in bot.lib_search_text_kb("zzzznope")[0])
+    finally:
+        bot.ENGINE = real_eng
+        bot.LIB["files"] = [f for f in bot.LIB["files"] if f["id"] not in (9911, 9912, 9913, 9914)]
+        bot.save_lib()
+        for p in paths:
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+    print("===== libsrch: done =====")
+
+
+_libsrch()
+
 sys.exit(FAIL[0])

@@ -1401,6 +1401,22 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 log.warning("report notify to %s failed: %s", aid, e)
         return
 
+    if data == "lib:search":
+        u["pending"] = {"kind": "libsearch"}
+        save_state()
+        await q.edit_message_text(
+            "🔍 ابعت كلمة البحث: اسم ملف، اسم مادة، أو أي كلمة جوه الملفات نفسها. (أو /cancel)")
+        return
+
+    if data.startswith("lib:srt:"):
+        query = u.get("lib_q")
+        if not query:
+            await q.answer("ابدأ بحث جديد الأول", show_alert=True)
+            return
+        txt, kb, _ = lib_search_text_kb(query, data.split(":")[2])
+        await q.edit_message_text(txt, parse_mode="Markdown", reply_markup=kb)
+        return
+
     if data == "lib:mod" or data.startswith("lib:mod:"):
         if not is_admin(uid):
             await q.answer("للأدمن بس", show_alert=True)
@@ -1496,6 +1512,61 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 # ---------- library ----------
 
+def lib_search(query, sort="rel"):
+    """Search the shared library (spec 19): by file/uploader name and inside
+    indexed file contents. sort: rel | new | dl | rate."""
+    files = [f for f in LIB["files"] if f["status"] == "approved"]
+    ql = query.lower().strip()
+    name_hits = [f for f in files if ql in f["name"].lower() or ql in f.get("by", "").lower()]
+    content = {}
+    try:
+        for h in ENGINE.search(query, top_k=10):
+            c = h.get("course", "")
+            if c.startswith("lib_"):
+                try:
+                    fid = int(c[4:])
+                except ValueError:
+                    continue
+                content[fid] = content.get(fid, 0) + 1
+    except Exception as e:
+        log.warning("lib content search failed: %s", e)
+    content_hits = sorted((f for f in files if f["id"] in content and f not in name_hits),
+                          key=lambda f: -content[f["id"]])
+    if sort == "new":
+        return sorted(name_hits + content_hits, key=lambda f: f.get("date", ""), reverse=True)
+    if sort == "dl":
+        return sorted(name_hits + content_hits, key=lambda f: f.get("downloads", 0), reverse=True)
+    if sort == "rate":
+        return sorted(name_hits + content_hits,
+                      key=lambda f: f.get("up", 0) - f.get("down", 0), reverse=True)
+    return name_hits + content_hits
+
+
+def lib_search_text_kb(query, sort="rel"):
+    res = lib_search(query, sort)[:10]
+    sort_lbl = {"rel": "الأكثر صلة", "new": "الأحدث", "dl": "الأكثر تحميلًا",
+                "rate": "الأعلى تقييمًا"}[sort]
+    lines = [f"🔍 نتايج البحث عن «{md_escape(query)}» (مرتبة: {sort_lbl}):"]
+    rows = []
+    if not res:
+        lines.append("\nمفيش نتايج 😕 جرّب كلمة تانية أو ارفع الملف بنفسك 👇")
+    for f in res:
+        extra = []
+        if f.get("downloads"):
+            extra.append(f"⬇️{f['downloads']}")
+        if f.get("up") or f.get("down"):
+            extra.append(f"👍{f.get('up', 0)}👎{f.get('down', 0)}")
+        lines.append(f"• {md_escape(f['name'])}" + (f" ({' '.join(extra)})" if extra else ""))
+        rows.append([InlineKeyboardButton(f"⬇️ {f['name'][:40]}", callback_data=f"lib:get:{f['id']}")])
+    rows.append([InlineKeyboardButton("الأكثر صلة", callback_data="lib:srt:rel"),
+                 InlineKeyboardButton("الأحدث", callback_data="lib:srt:new")])
+    rows.append([InlineKeyboardButton("الأكثر تحميلًا", callback_data="lib:srt:dl"),
+                 InlineKeyboardButton("الأعلى تقييمًا", callback_data="lib:srt:rate")])
+    rows.append([InlineKeyboardButton("🔍 بحث جديد", callback_data="lib:search"),
+                 InlineKeyboardButton("⬅️ المكتبة", callback_data="lib")])
+    return "\n".join(lines), InlineKeyboardMarkup(rows), len(res)
+
+
 def lib_unindex(entry):
     """Remove an approved file's chunks from the study index."""
     global ENGINE
@@ -1586,7 +1657,8 @@ async def show_library(msg, uid, edit=None):
                 votes += f" 🚩{f['reports']}"
             text_lines.append(f"• {md_escape(f['name'])}{mark} ({fmt_size(f['size'])}){votes} - {md_escape(f['by'])}")
             rows.append([InlineKeyboardButton(f"⬇️ {f['name'][:40]}", callback_data=f"lib:get:{f['id']}")])
-    rows.append([InlineKeyboardButton("⬆️ ارفع ملف", callback_data="lib:up")])
+    rows.append([InlineKeyboardButton("⬆️ ارفع ملف", callback_data="lib:up"),
+                 InlineKeyboardButton("🔍 بحث", callback_data="lib:search")])
     if is_admin(uid):
         pend = sum(1 for f in LIB["files"] if f["status"] == "pending")
         flagged = sum(1 for f in approved if f.get("reports"))
@@ -2545,6 +2617,17 @@ async def answer_flow(msg, uid, text):
             save_state()
             await thinking.delete()
             await msg.reply_text("حصلت مشكلة 😕 جرّب تاني.")
+        return
+
+    if pend.get("kind") == "libsearch":
+        u["pending"] = None
+        u["lib_q"] = text[:80]
+        save_state()
+        txt, kb, n = lib_search_text_kb(u["lib_q"])
+        await msg.reply_text(txt, parse_mode="Markdown", reply_markup=kb)
+        if n:
+            STATE["stats"]["lib_searches"] = STATE["stats"].get("lib_searches", 0) + 1
+            save_state()
         return
 
     if pend.get("kind") == "conv_rename":
