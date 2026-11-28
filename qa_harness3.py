@@ -113,4 +113,38 @@ async def main():
     return FAIL[0]
 
 
-sys.exit(asyncio.run(main()))
+asyncio.run(main())
+
+# --- SM-2 unit checks (appended 4:23) ---
+import datetime as _dt
+
+def _sm2():
+    f = [0]
+    def chk(name, cond, detail=""):
+        if cond: f[0] += 0; PASS[0] += 1; print("PASS", name)
+        else: FAIL[0] += 1; print("FAIL:", name, "|", detail)
+    today = _dt.date.today()
+    c = {"id": "x", "front": "f", "back": "b", "reps": 0, "ease": 2.5, "interval": 0,
+         "due": today.isoformat()}
+    bot.sm2_update(c, 2)
+    chk("sm2 first good: reps1 interval1 due tomorrow",
+        c["reps"] == 1 and c["interval"] == 1
+        and c["due"] == (today + _dt.timedelta(days=1)).isoformat(), str(c))
+    bot.sm2_update(c, 2)
+    chk("sm2 second good: interval 3", c["reps"] == 2 and c["interval"] == 3, str(c))
+    c2 = {"id": "y", "front": "f2", "back": "b", "reps": 5, "ease": 2.5, "interval": 20,
+          "due": "2026-12-20"}
+    bot.sm2_update(c2, 0)
+    chk("sm2 lapse: reps reset, due today", c2["reps"] == 0 and c2["due"] == today.isoformat()
+        and c2.get("lapses") == 1, str(c2))
+    u = {"decks": {"c1": [c, c2]}}
+    chk("due count: only c2 due today", bot.deck_due_count(u, "c1") == 1)
+    fl = {"course": "c1", "cards": ["x", {"front": "legacy", "back": "l"}], "idx": 0}
+    chk("resolver id-based", bot._flash_card(u, fl)["id"] == "x")
+    fl["idx"] = 1
+    chk("resolver legacy dict", bot._flash_card(u, fl)["front"] == "legacy")
+    print(f"===== sm2: done =====")
+
+_sm2()
+
+sys.exit(FAIL[0])

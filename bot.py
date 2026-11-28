@@ -17,13 +17,14 @@ otherwise exact file passages + heuristic MCQs. Works fully without the key.
 Admin: /admin <claim_code> (config.admin_claim_code), then /stats /reload.
 """
 import asyncio
+import hashlib
 import json
 import logging
 import os
 import random
 import re
 import time
-from datetime import date, datetime, time as dtime
+from datetime import date, datetime, time as dtime, timedelta
 from zoneinfo import ZoneInfo
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -562,8 +563,11 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             await q.edit_message_text("ثانية واحدة بجهز الكروت… ⏳")
             await start_flash(q.message, cid, uid)
             return
-        rows = [[InlineKeyboardButton(f"{c['emoji']} {c['name'][:40]}",
-                                      callback_data=f"fc:c:{c['id']}")]
+        rows = [[InlineKeyboardButton(
+                    f"{c['emoji']} {c['name'][:36]}"
+                    + (f" ({deck_due_count(u, c['id'])} مستحق)"
+                       if deck_due_count(u, c['id']) else ""),
+                    callback_data=f"fc:c:{c['id']}")]
                 for c in all_courses()[:20]
                 if any(d["course"] == c["id"] for d in ENGINE.docs)]
         rows.append([InlineKeyboardButton("⬅️ الرئيسية", callback_data="home")])
@@ -583,23 +587,35 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         fl = u.get("flash")
         if not fl:
             return
-        card = fl["cards"][fl["idx"]]
+        card = _flash_card(u, fl)
+        if not card:
+            return
         body = f"🃏 *{md_escape(card['front'])}*\n\n{md_escape(card['back'])}"
         if card.get("page"):
             body += f"\n📄 صفحة {card['page']}"
         await q.edit_message_text(
             body, parse_mode="Markdown",
-            reply_markup=InlineKeyboardMarkup([[
-                InlineKeyboardButton("✅ عارفها", callback_data="fc:know"),
-                InlineKeyboardButton("❌ لسه", callback_data="fc:dont")]]))
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("❌ نسيت", callback_data="fc:r:0"),
+                 InlineKeyboardButton("😐 صعبة", callback_data="fc:r:1")],
+                [InlineKeyboardButton("✅ جيدة", callback_data="fc:r:2"),
+                 InlineKeyboardButton("💪 سهلة", callback_data="fc:r:3")]]))
         return
 
-    if data in ("fc:know", "fc:dont"):
+    if data.startswith("fc:r:") or data in ("fc:know", "fc:dont"):
         fl = u.get("flash")
         if not fl:
             return
         if data == "fc:know":
-            fl["known"] += 1
+            quality = 2
+        elif data == "fc:dont":
+            quality = 0
+        else:
+            quality = int(data.rsplit(":", 1)[1])
+        card = _flash_card(u, fl)
+        if card is not None and "id" in card:
+            sm2_update(card, quality)
+        fl.setdefault("ratings", []).append(quality)
         fl["idx"] += 1
         save_state()
         bg_state_sync()
@@ -1527,32 +1543,104 @@ def record_quiz_result(u, cid, quiz):
                 p["mistakes"].append(stem)
     p["mistakes"] = p["mistakes"][-10:]
 
-# ---------- flashcards ----------
+# ---------- flashcards (SM-2 spaced repetition) ----------
+
+def _card_id(front):
+    return hashlib.md5(front.strip().lower().encode()).hexdigest()[:10]
+
+
+def get_deck(u, cid):
+    return u.setdefault("decks", {}).setdefault(cid, [])
+
+
+def sm2_update(card, quality):
+    """Simplified SM-2. quality: 0=نسيت 1=صعبة 2=جيدة 3=سهلة."""
+    today = date.today()
+    if quality == 0:
+        card["reps"] = 0
+        card["interval"] = 0
+        card["due"] = today.isoformat()
+        card["lapses"] = card.get("lapses", 0) + 1
+        return
+    ease = max(1.3, card.get("ease", 2.5)
+               + (0.1 - (3 - quality) * (0.08 + (3 - quality) * 0.02)))
+    reps = card.get("reps", 0) + 1
+    interval = (1 if reps == 1 else 3 if reps == 2
+                else max(1, round(card.get("interval", 1) * ease)))
+    card.update(reps=reps, ease=round(ease, 3), interval=interval,
+                due=(today + timedelta(days=interval)).isoformat())
+
+
+def _flash_card(u, fl):
+    """Resolve the current session card (new id-based or legacy dict)."""
+    try:
+        item = fl["cards"][fl["idx"]]
+    except (IndexError, KeyError, TypeError):
+        return None
+    if isinstance(item, dict):
+        return item
+    for c in get_deck(u, fl.get("course", "")):
+        if c["id"] == item:
+            return c
+    return None
+
+
+def deck_due_count(u, cid):
+    today = date.today().isoformat()
+    return sum(1 for c in u.get("decks", {}).get(cid, [])
+               if c.get("due", today) <= today)
+
 
 async def start_flash(msg, cid, uid):
     course = course_by_id(cid)
-    chunks = pick_quiz_chunks(cid, n=12 if (llm.available(CFG) and llm_quota_ok(uid)) else 26)
-    if not chunks:
-        await msg.reply_text("الملف ده مش مفهرس 😕")
-        return
-    cards = []
-    if llm.available(CFG) and llm_quota_ok(uid):
-        try:
-            cards = llm.make_flashcards(chunks, course["name"], CFG, n=8)
-            if cards:
-                llm_quota_bump(uid)
-        except Exception as e:
-            log.warning("gemini flashcards failed: %s", e)
-    if not cards:
-        cards = quiz_engine.generate_flashcards(chunks, n=8)
-    if not cards:
-        await msg.reply_text("مش قادر أطلّع كروت من الجزء ده 😕 جرّب تاني.")
-        return
     u = user_rec(uid)
-    u["flash"] = {"course": cid, "cards": cards, "idx": 0, "known": 0}
+    deck = get_deck(u, cid)
+    today = date.today().isoformat()
+
+    due = [c for c in deck if c.get("reps", 0) > 0 and c.get("due", today) <= today]
+    fresh = [c for c in deck if c.get("reps", 0) == 0]
+    session = (due + fresh)[:12]
+
+    if len(session) < 4:
+        chunks = pick_quiz_chunks(cid, n=12 if (llm.available(CFG) and llm_quota_ok(uid)) else 26)
+        if chunks:
+            cards = []
+            if llm.available(CFG) and llm_quota_ok(uid):
+                try:
+                    cards = llm.make_flashcards(chunks, course["name"], CFG, n=8)
+                    if cards:
+                        llm_quota_bump(uid)
+                except Exception as e:
+                    log.warning("gemini flashcards failed: %s", e)
+            if not cards:
+                cards = quiz_engine.generate_flashcards(chunks, n=8)
+            have = {c["id"] for c in deck}
+            for c in cards:
+                fid = _card_id(c["front"])
+                if fid not in have:
+                    deck.append({"id": fid, "front": c["front"], "back": c["back"],
+                                 "page": c.get("page"), "reps": 0, "ease": 2.5,
+                                 "interval": 0, "due": today})
+                    have.add(fid)
+            fresh = [c for c in deck if c.get("reps", 0) == 0]
+            session = (due + fresh)[:12]
+
+    if not session:
+        if not deck:
+            await msg.reply_text("الملف ده مش مفهرس 😕")
+            return
+        next_due = min((c["due"] for c in deck if c.get("reps", 0) > 0), default=None)
+        await msg.reply_text("مفيش كروت مستحقة النهاردة 🎉"
+                             + (f"\nأقرب مراجعة جاية: {next_due}" if next_due else ""))
+        return
+
+    u["flash"] = {"course": cid, "cards": [c["id"] for c in session],
+                  "idx": 0, "ratings": []}
     save_state()
-    await msg.reply_text(f"🃏 فلاش كاردز *{md_escape(course['name'])}* - {len(cards)} كارت. اقلب وراجع!",
-                         parse_mode="Markdown")
+    bg_state_sync()
+    await msg.reply_text(
+        f"🃏 فلاش كاردز *{md_escape(course['name'])}* - {len(session)} كارت في جلسة النهاردة. اقلب وراجع!",
+        parse_mode="Markdown")
     await send_next_flash(msg, uid)
 
 
@@ -1563,19 +1651,30 @@ async def send_next_flash(msg, uid):
         return
     i, cards = fl["idx"], fl["cards"]
     if i >= len(cards):
-        known, total = fl["known"], len(cards)
-        pct = known / total * 100 if total else 0
+        ratings = fl.get("ratings", [])
+        total = len(cards)
+        good = ratings.count(2) + ratings.count(3)
+        pct = good / total * 100 if total else 0
         verdict = ("مستواك ممتاز في الجزء ده 🏆" if pct >= 80 else
                    "كويس، راجع اللي وقف معاك مرة تانية 👏" if pct >= 50 else
                    "الجزء ده محتاج مذاكرة مش بس مراجعة 📖 اسألني فيه")
-        await msg.reply_text(f"خلصت الكروت ✅\nعارف: *{known}/{total}*\n{verdict}",
-                             parse_mode="Markdown")
+        summary = (f"💪 سهلة: {ratings.count(3)}  ✅ جيدة: {ratings.count(2)}\n"
+                   f"😐 صعبة: {ratings.count(1)}  ❌ نسيت: {ratings.count(0)}")
+        await msg.reply_text(
+            f"خلصت جلسة النهاردة ✅\n{summary}\n{verdict}\n\nالكروت اللي وقفت معاك هترجعلك تاني على حسب نظام التكرار المتباعد 😉",
+            parse_mode="Markdown")
         u.pop("flash", None)
         save_state()
+        bg_state_sync()
         return
-    card = cards[i]
+    card = _flash_card(u, fl)
+    if not card:
+        fl["idx"] += 1
+        save_state()
+        await send_next_flash(msg, uid)
+        return
     await msg.reply_text(
-        f"🃏 كارت {i+1}/{len(cards)}\n\n*{md_escape(card['front'])}*\n\n_فكر في الإجابة الأول…_",
+        f"🏏 كارت {i+1}/{len(cards)}\n\n*{md_escape(card['front'])}*\n\n_فكر في الإجابة الأول…_",
         parse_mode="Markdown",
         reply_markup=InlineKeyboardMarkup(
             [[InlineKeyboardButton("👁 أظهر الإجابة", callback_data="fc:show")]]))
