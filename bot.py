@@ -62,8 +62,12 @@ log = logging.getLogger("lum-nursing")
 # ---------- config / state ----------
 
 def load_config():
-    with open(CONFIG_PATH, encoding="utf-8") as f:
-        return json.load(f)
+    """config.json is optional (cloud host): secrets come from env vars."""
+    try:
+        with open(CONFIG_PATH, encoding="utf-8") as f:
+            return json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
 
 
 def load_json(path, default):
