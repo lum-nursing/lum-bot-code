@@ -5,3 +5,4 @@ nightwork.log
 __pycache__/
 *.zip
 .vault/
+.deploy-hook
