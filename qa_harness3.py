@@ -406,4 +406,40 @@ def _quizkinds():
 
 _quizkinds()
 
+def _voicebtns():
+    """QA for voice-note UX buttons (spec 7)."""
+    chk = check
+    uid = 777020
+    u = bot.user_rec(uid)
+    u["last_voice"] = "نص الفويس التجريبي هنا"
+    bot.save_state()
+
+    class Q(FakeQuery):
+        pass
+
+    async def go():
+        q = Q("vc:text", uid)
+        upd = _t.SimpleNamespace(callback_query=q, effective_user=_t.SimpleNamespace(id=uid, full_name="x"))
+        await bot.on_button(upd, _t.SimpleNamespace())
+        chk("vc:text shows transcript", any("نص الفويس التجريبي" in r for r in q.message.replies), str(q.message.replies)[:100])
+
+        q = Q("vc:retry", uid)
+        upd = _t.SimpleNamespace(callback_query=q, effective_user=_t.SimpleNamespace(id=uid, full_name="x"))
+        await bot.on_button(upd, _t.SimpleNamespace())
+        chk("vc:retry prompts", any("🎤" in r for r in q.message.replies), str(q.message.replies)[:100])
+
+        u2 = bot.user_rec(777021)
+        u2.pop("last_voice", None)
+        bot.save_state()
+        q = Q("vc:text", 777021)
+        upd = _t.SimpleNamespace(callback_query=q, effective_user=_t.SimpleNamespace(id=777021, full_name="x"))
+        await bot.on_button(upd, _t.SimpleNamespace())
+        chk("vc:text empty alerts", bool(q.answers), str(q.answers))
+
+    asyncio.run(go())
+    print("===== voicebtns: done =====")
+
+
+_voicebtns()
+
 sys.exit(FAIL[0])

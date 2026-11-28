@@ -794,6 +794,19 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                             parse_mode="Markdown")
         return
 
+    if data == "vc:text":
+        vt = u.get("last_voice")
+        if not vt:
+            await q.answer("مفيش نص فويس محفوظ", show_alert=True)
+            return
+        await q.message.reply_text(f"📝 نص الفويس كامل:\n\n«{vt}»")
+        return
+
+    if data == "vc:retry":
+        await q.answer()
+        await q.message.reply_text("اتفضل، سجّل الفويس الجديد وابعته 🎤")
+        return
+
     if data == "src:open":
         qa = u.get("last_qa") or {}
         src = qa.get("src") or []
@@ -2003,16 +2016,33 @@ async def on_voice(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             "ميزة الأسئلة بالصوت محتاجة مفتاح Gemini المجاني - لسه مش متوصلة 🎙\n"
             "اكتب سؤالك دلوقتي وهجاوبك عادي.")
         return
+    voice = update.message.voice
+    if getattr(voice, "duration", 0) and voice.duration > 120:
+        await update.message.reply_text("الفويس طويل أوي 🎙 خليها أقل من دقيقتين وابعتها تاني.")
+        return
+    if getattr(voice, "file_size", 0) and voice.file_size > 10 * 1024 * 1024:
+        await update.message.reply_text("حجم الفويس كبير أوي 😅 جرّب تسجل أقصر.")
+        return
+    if not llm_quota_ok(uid):
+        await update.message.reply_text(
+            f"وصلت للحد اليومي ({DAILY_LLM_LIMIT} سؤال) عشان الخدمة المجانية تفضل شغالة للكل 🙏 بكرة يوم جديد!")
+        return
     thinking = await update.message.reply_text("بسمعك… 🎧")
     try:
-        f = await update.message.voice.get_file()
+        f = await voice.get_file()
         data = await f.download_as_bytearray()
         text = llm.transcribe_audio(bytes(data), GEMINI_KEY)
+        llm_quota_bump(uid)
     except Exception as e:
         log.warning("transcription failed: %s", e)
         await thinking.edit_text("مش سامعك كويس 😅 ابعت الفويس تاني أو اكتب سؤالك.")
         return
-    await thinking.edit_text(f"🎙 سمعتك بتقول: «{text[:300]}»")
+    u["last_voice"] = text[:1500]
+    save_state()
+    kb = InlineKeyboardMarkup([[
+        InlineKeyboardButton("📝 عرض النص كامل", callback_data="vc:text"),
+        InlineKeyboardButton("🔁 إعادة التسجيل", callback_data="vc:retry")]])
+    await thinking.edit_text(f"🎙 سمعتك بتقول: «{text[:300]}»", reply_markup=kb)
     await answer_flow(update.message, uid, text)
 
 
