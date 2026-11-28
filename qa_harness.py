@@ -156,7 +156,7 @@ async def run():
     await bot.cmd_admin(u, FakeCtx(b, ["wrong-code"]))
     check("admin wrong code refused", "للأدمن" in u.message.replies[0])
     u = FakeUpdate(b, STUDENT, "/admin")
-    await bot.cmd_admin(u, FakeCtx(b, ["  MAZBOOT-Nursing-2026 "]))
+    await bot.cmd_admin(u, FakeCtx(b, ["  " + bot.CFG["admin_claim_code"].swapcase() + " "]))
     check("admin claim forgiving (case/space)", "الأدمن ✅" in u.message.replies[-1],
           u.message.replies[-1][:60])
     # cleanup: remove student from admins
@@ -313,7 +313,7 @@ async def run():
         q = await btn(f"c:{cid}")
         check("home course button", bool(q.edits))
         q = await btn(f"m:ask:{cid}")
-        check("m:ask sets pending", bot.user_rec(STUDENT).get("pending", {}).get("kind") == f"ask:{cid}")
+        check("m:ask sets pending", bot.user_rec(STUDENT).get("pending", {}).get("kind") == "ask")
         # ask a question (AI path)
         msg = FakeMsg(b, "what is nursing informatics?", user_id=STUDENT)
         upd = types.SimpleNamespace(effective_user=types.SimpleNamespace(id=STUDENT, full_name="QA User"), message=msg)

@@ -16,6 +16,7 @@ otherwise exact file passages + heuristic MCQs. Works fully without the key.
 
 Admin: /admin <claim_code> (config.admin_claim_code), then /stats /reload.
 """
+import asyncio
 import json
 import logging
 import os
@@ -29,6 +30,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
                           ContextTypes, MessageHandler, filters)
 
+import hf_sync
 import llm
 import pdf_tools
 import quiz_engine
@@ -191,6 +193,38 @@ def save_state():
             pass
 
 
+_state_sync_busy = False
+
+
+def bg_state_sync():
+    """Fire-and-forget commit of the small state JSON to the HF backup.
+
+    Keeps quiz/flashcard progress safe across Render restarts (ephemeral
+    disk) without waiting for the 10-minute full backup. At most one
+    sync in flight; extra calls during a sync are dropped safely because
+    the next event will sync again.
+    """
+    global _state_sync_busy
+    if _state_sync_busy or not hf_sync.enabled():
+        return
+    _state_sync_busy = True
+
+    async def _run():
+        global _state_sync_busy
+        try:
+            r = await asyncio.to_thread(hf_sync.backup_state)
+            log.info("bg state sync: %s", r)
+        except Exception as e:  # noqa: BLE001
+            log.warning("bg state sync failed: %s", e)
+        finally:
+            _state_sync_busy = False
+
+    try:
+        asyncio.get_running_loop().create_task(_run())
+    except RuntimeError:
+        _state_sync_busy = False
+
+
 def save_lib():
     save_json(LIB_META, LIB)
 
@@ -330,6 +364,17 @@ def tools_keyboard():
                for k in order[i:i + 2]]
         rows.append(row)
     rows.append([InlineKeyboardButton("⬅️ الرئيسية", callback_data="home")])
+    return InlineKeyboardMarkup(rows)
+
+
+def qa_actions_keyboard(cid):
+    """Buttons under every tutor answer (spec 5.6): simpler + test me +
+    flashcards + save."""
+    rows = [[InlineKeyboardButton("🧒 اشرحها أبسط", callback_data="simpler")]]
+    if cid:
+        rows.append([InlineKeyboardButton("📝 اختبرني", callback_data=f"m:quiz:{cid}"),
+                     InlineKeyboardButton("🃏 فلاش كاردز", callback_data=f"fc:c:{cid}")])
+        rows.append([InlineKeyboardButton("📌 احفظها", callback_data="saveqa")])
     return InlineKeyboardMarkup(rows)
 
 
@@ -557,6 +602,7 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             fl["known"] += 1
         fl["idx"] += 1
         save_state()
+        bg_state_sync()
         await send_next_flash(q.message, uid)
         return
 
@@ -623,6 +669,37 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             f"🌐 {tr_mod.MODES[mode]}\n\nابعت النص (عربي ← إنجليزي تلقائي) وأنا أترجمه 👇")
         return
 
+    if data == "saveqa":
+        qa = u.get("last_qa")
+        if not qa:
+            await q.answer("مفيش إجابة تتحفظ دلوقتي", show_alert=True)
+            return
+        saved = u.setdefault("saved", [])
+        saved.append({"q": qa["q"][:300], "a": qa["a"][:1500],
+                      "course": u.get("course", ""), "ts": int(time.time())})
+        del saved[:-30]
+        save_state()
+        bg_state_sync()
+        await q.answer("اتحفظت في ملفك 📌 هتلاقيها في «ملفي في المادة»")
+        return
+
+    if data == "saved:list":
+        saved = u.get("saved") or []
+        cid_now = u.get("course")
+        items = [s for s in saved if not cid_now or s.get("course") == cid_now] or saved
+        if not items:
+            await q.edit_message_text(
+                "📌 لسه مفيش محفوظات. دوس «احفظها» تحت أي إجابة تعجبك.",
+                reply_markup=InlineKeyboardMarkup(
+                    [[InlineKeyboardButton("⬅️ الرئيسية", callback_data="home")]]))
+            return
+        await q.edit_message_text(f"📌 آخر {min(len(items), 8)} محفوظات:")
+        for s in items[-8:]:
+            await send_long(q.message,
+                            f"❓ {md_escape(s['q'][:200])}\n\n{md_escape(s['a'][:1200])}",
+                            parse_mode="Markdown")
+        return
+
     if data == "simpler":
         qa = u.get("last_qa")
         if not qa or not llm.available(CFG):
@@ -687,7 +764,15 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             txt += "\n⚠️ *نقط ضعفك (راجعها):*\n" + "\n".join(
                 f"• {md_escape(m)}" for m in p["mistakes"][-5:])
             txt += "\n\nالكويزات الجاية هتركّز عليهم تلقائي 😉"
-        await q.edit_message_text(txt, parse_mode="Markdown")
+        n_saved = len([s for s in (u.get("saved") or [])
+                       if not cid or s.get("course") == cid])
+        if n_saved:
+            txt += f"\n\n📌 عندك {n_saved} محفوظات"
+        await q.edit_message_text(
+            txt, parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("📌 اعرض المحفوظات", callback_data="saved:list")],
+                [InlineKeyboardButton("⬅️ الرئيسية", callback_data="home")]]))
         return
 
     if data.startswith("m:cram:"):
@@ -1576,8 +1661,7 @@ async def answer_flow(msg, uid, text):
             u["last_qa"] = {"q": text, "a": ans[:2000]}
             save_state()
             await thinking.delete()
-            await send_long(msg, ans, reply_markup=InlineKeyboardMarkup(
-                [[InlineKeyboardButton("🧒 اشرحها أبسط", callback_data="simpler")]]))
+            await send_long(msg, ans, reply_markup=qa_actions_keyboard(cid))
             return
         except Exception as e:
             log.warning("gemini answer failed: %s", e)
@@ -1587,8 +1671,7 @@ async def answer_flow(msg, uid, text):
     u["last_qa"] = {"q": text, "a": " ".join(h["text"][:600] for h in hits[:2])}
     save_state()
     await send_long(msg, formatted, parse_mode="Markdown",
-                    reply_markup=InlineKeyboardMarkup(
-                        [[InlineKeyboardButton("🧒 اشرحها أبسط", callback_data="simpler")]]))
+                    reply_markup=qa_actions_keyboard(cid))
 
 
 async def on_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -1747,6 +1830,7 @@ async def send_next_quiz_question(msg, uid):
         record_quiz_result(u, quiz["course"], quiz)
         u.pop("quiz", None)
         save_state()
+        bg_state_sync()
         return
     qq = questions[i]
     head = f"سؤال {i+1}/{len(questions)}"
@@ -1783,6 +1867,7 @@ async def handle_quiz_answer(qmsg, uid, qidx, opt):
         body += f"\n📄 راجع صفحة {page}"
     quiz["idx"] += 1
     save_state()
+    bg_state_sync()
     await qmsg.edit_message_text(f"{md_escape(str(question['q'])[:400])}\n\n{body}")
     await send_next_quiz_question(qmsg.message, uid)
 

@@ -48,6 +48,33 @@ def restore():
         return "restore failed: %s" % e
 
 
+def backup_state():
+    """Push only the small mutable JSON (state + library meta).
+
+    Cheap enough to run per quiz/flash event so a restart never costs
+    a student more than a few seconds of progress.
+    """
+    if not enabled():
+        return "disabled"
+    try:
+        from huggingface_hub import CommitOperationAdd, HfApi
+        _ensure_repo()
+        ops = []
+        for rel in ("state.json", os.path.join("library", "library.json")):
+            full = os.path.join(DATA, rel)
+            if os.path.exists(full):
+                ops.append(CommitOperationAdd(
+                    path_in_repo=rel.replace(os.sep, "/"),
+                    path_or_fileobj=full))
+        if ops:
+            HfApi(token=TOKEN).create_commit(
+                REPO, repo_type="dataset", operations=ops,
+                commit_message="state sync %d" % int(time.time()))
+        return "state synced (%d files)" % len(ops)
+    except Exception as e:  # noqa: BLE001
+        return "state backup failed: %s" % e
+
+
 def backup():
     """Push DATA (minus tmp) to the dataset repo. Returns a status string."""
     if not enabled():
