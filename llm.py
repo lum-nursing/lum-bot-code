@@ -75,10 +75,10 @@ def _gemini_call(prompt, key, timeout=40):
         api = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         try:
             r = requests.post(api, params={"key": key}, json=body, timeout=timeout)
-            if r.status_code in (404, 429, 500, 503):
+            if r.status_code != 200:
+                # never log r.url or the raw HTTPError here: both carry the API key
                 last_err = f"{model}: HTTP {r.status_code}"
                 continue
-            r.raise_for_status()
             data = r.json()
             cand = data["candidates"][0]
             text = "".join(p.get("text", "") for p in cand.get("content", {}).get("parts", []))
@@ -86,7 +86,7 @@ def _gemini_call(prompt, key, timeout=40):
                 return text
             last_err = f"{model}: empty response ({cand.get('finishReason')})"
         except requests.RequestException as e:
-            last_err = f"{model}: {e}"
+            last_err = f"{model}: {type(e).__name__}"
             continue
     raise RuntimeError(f"all gemini models failed: {last_err}")
 
@@ -237,7 +237,9 @@ def transcribe_audio(data, key):
               "generationConfig": {"temperature": 0.1, "maxOutputTokens": 600}},
         timeout=60,
     )
-    r.raise_for_status()
+    if r.status_code != 200:
+        # sanitized: the raw HTTPError message would carry the API key in its URL
+        raise RuntimeError(f"transcribe HTTP {r.status_code}")
     return r.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
 
 
@@ -272,22 +274,82 @@ JSON:"""
     return out
 
 
-def make_quiz(chunks, course_name, cfg, n=5, student_ctx=""):
-    """Generate n MCQs from chunks. Returns list of question dicts or [] on failure."""
+TF_OPTS = ["✅ صح", "❌ غلط"]
+
+
+def _norm_quiz_items(items, default_kind):
+    """Normalize raw LLM quiz JSON items. TF items get fixed صح/غلط options;
+    everything else must be a 4-option MCQ (fillblank is an MCQ with a blank)."""
+    out = []
+    for it in items:
+        try:
+            k = str(it.get("kind", default_kind)).lower()
+            page = int(it.get("page", 0) or 0)
+            explain = str(it.get("explain", ""))
+            if k == "tf":
+                raw = it["answer"]
+                is_true = raw is True or (isinstance(raw, str) and raw.strip().lower() in ("true", "صح"))
+                out.append({"q": str(it["q"]), "options": list(TF_OPTS),
+                            "answer": 0 if is_true else 1,
+                            "explain": explain, "page": page, "type": "tf"})
+            else:
+                opts = [str(o) for o in it["options"]][:4]
+                if len(opts) != 4:
+                    continue
+                out.append({"q": str(it["q"]), "options": opts,
+                            "answer": int(it["answer"]) % 4,
+                            "explain": explain, "page": page,
+                            "type": "fillblank" if k == "fillblank" else "llm"})
+        except (KeyError, TypeError, ValueError):
+            continue
+    return out
+
+
+def make_quiz(chunks, course_name, cfg, n=5, student_ctx="", kind="mcq"):
+    """Generate n questions from chunks. kind: mcq | tf | fillblank | mix.
+    Returns list of question dicts or [] on failure."""
     ctx = "\n\n".join(f"[صفحة {c['page']}]\n{c['text']}" for c in chunks[:6])
-    prompt = f"""إنت دكتور مادة جامعي بتجهز كويز MCQ لطلبة تمريض مصريين من ملف "{course_name}".
-اعمل {n} أسئلة اختيار من متعدد من المقاطع دي بس، وركّز على الحاجات اللي بتيجي في الامتحانات.
+    base = f"""إنت دكتور مادة جامعي بتجهز كويز لطلبة تمريض مصريين من ملف "{course_name}".
+ركّز على الحاجات اللي بتيجي في الامتحانات.
 {student_ctx}
 
-قواعد:
+قواعد عامة:
 - السؤال بالعربي البسيط والمصطلحات الطبية English.
-- 4 اختيارات، إجابة واحدة صح.
 - الشرح بالمصري بأسلوب دكتور بيحب مادته: ليه الإجابة صح + معلومة تثبّت الفكرة + رقم الصفحة.
-- رد بصيغة JSON فقط من غير أي كلام زيادة، بالشكل ده بالظبط:
-[{{"q": "نص السؤال", "options": ["أ", "ب", "ج", "د"], "answer": 0, "explain": "الشرح بالمصري", "page": 12}}]
+- رد بصيغة JSON فقط من غير أي كلام زيادة.
 
 المقاطع:
 {ctx}
+"""
+    if kind == "tf":
+        prompt = base + f"""
+اعمل {n} جملة صح أو غلط من المقاطع دي بس، نصها صح ونصها غلط (الغلط يكون غلط علمي واضح مش لعب كلام).
+بالشكل ده بالظبط:
+[{{"q": "الجملة", "answer": true, "explain": "الشرح بالمصري", "page": 12}}]
+
+JSON:"""
+    elif kind == "fillblank":
+        prompt = base + f"""
+اعمل {n} سؤال املأ الفراغ من المقاطع دي بس: جملة فيها فراغ "………" مكان كلمة مهمة، و4 اختيارات منها الإجابة.
+بالشكل ده بالظبط:
+[{{"q": "جملة فيها ………", "options": ["أ", "ب", "ج", "د"], "answer": 0, "explain": "الشرح بالمصري", "page": 12}}]
+
+JSON:"""
+    elif kind == "mix":
+        prompt = base + f"""
+اعمل {n} سؤال متنوع من المقاطع دي بس: خلّي نصهم تقريبًا اختيار من متعدد (kind: mcq، 4 اختيارات وإجابة واحدة صح)
+ونصهم صح أو غلط (kind: tf، جملة وanswer: true أو false).
+بالشكل ده بالظبط:
+[{{"kind": "mcq", "q": "نص السؤال", "options": ["أ", "ب", "ج", "د"], "answer": 0, "explain": "الشرح بالمصري", "page": 12}},
+ {{"kind": "tf", "q": "الجملة", "answer": true, "explain": "الشرح بالمصري", "page": 12}}]
+
+JSON:"""
+    else:
+        prompt = base + f"""
+اعمل {n} أسئلة اختيار من متعدد من المقاطع دي بس.
+- 4 اختيارات، إجابة واحدة صح.
+بالشكل ده بالظبط:
+[{{"q": "نص السؤال", "options": ["أ", "ب", "ج", "د"], "answer": 0, "explain": "الشرح بالمصري", "page": 12}}]
 
 JSON:"""
     raw = _call(prompt, cfg)
@@ -298,20 +360,6 @@ JSON:"""
         items = json.loads(m.group(0))
     except json.JSONDecodeError:
         return []
-    out = []
-    for it in items:
-        try:
-            opts = [str(o) for o in it["options"]][:4]
-            if len(opts) != 4:
-                continue
-            out.append({
-                "q": str(it["q"]),
-                "options": opts,
-                "answer": int(it["answer"]) % 4,
-                "explain": str(it.get("explain", "")),
-                "page": int(it.get("page", 0)),
-                "type": "llm",
-            })
-        except (KeyError, TypeError, ValueError):
-            continue
-    return out
+    if not isinstance(items, list):
+        return []
+    return _norm_quiz_items(items, "tf" if kind == "tf" else kind)

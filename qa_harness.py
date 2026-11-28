@@ -325,7 +325,7 @@ async def run():
         q = await btn("simpler")
         check("simpler button", bool(q.edits) or bool(q.message.replies))
 
-        q = await btn(f"m:quiz:{cid}")
+        q = await btn(f"m:quiz:{cid}:mcq")  # kind chosen from the type picker
         check("quiz starts", bool(q.edits) or bool(q.message.replies))
         quiz = bot.user_rec(STUDENT).get("quiz")
         if quiz:

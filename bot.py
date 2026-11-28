@@ -431,6 +431,16 @@ def qa_actions_keyboard(cid):
     return InlineKeyboardMarkup(rows)
 
 
+def quiz_kind_keyboard(cid):
+    """Quiz type picker (spec: MCQ / true-false / fill-blank / mix)."""
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔀 ميكس متنوع", callback_data=f"m:quiz:{cid}:mix")],
+        [InlineKeyboardButton("🔘 اختيار من متعدد", callback_data=f"m:quiz:{cid}:mcq"),
+         InlineKeyboardButton("✅❌ صح وغلط", callback_data=f"m:quiz:{cid}:tf")],
+        [InlineKeyboardButton("✍️ املأ الفراغ", callback_data=f"m:quiz:{cid}:fillblank")],
+    ])
+
+
 def tr_keyboard():
     rows = [[InlineKeyboardButton(tr_mod.MODES[k], callback_data=f"tr:{k}")]
             for k in ("g", "gai", "lit", "acad", "exp")]
@@ -725,11 +735,16 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
 
     if data.startswith("m:quiz:"):
-        cid = data.split(":", 2)[2]
+        parts = data.split(":")
+        cid = parts[2]
         u["course"] = cid
         save_state()
-        await q.edit_message_text("ثانية واحدة بجهز الكويز… ⏳")
-        await start_quiz(q.message, cid, uid)
+        if len(parts) >= 4:
+            await q.edit_message_text("ثانية واحدة بجهز الكويز… ⏳")
+            await start_quiz(q.message, cid, uid, kind=parts[3])
+        else:
+            await q.edit_message_text("أنهي نوع كويز تحبه؟ 📝",
+                                      reply_markup=quiz_kind_keyboard(cid))
         return
 
     if data == "tr":
@@ -1907,6 +1922,21 @@ async def start_flash(msg, cid, uid):
                     have.add(fid)
             fresh = [c for c in deck if c.get("reps", 0) == 0]
             session = (due + fresh)[:12]
+        if len(session) < 4:
+            # fresh/tiny deck: widen the net once with a big deterministic sample
+            # so a new course doesn't dead-end on an unlucky random chunk pick
+            more = [d for d in ENGINE.docs if d["course"] == cid][:80]
+            if len(more) > len(chunks or []):
+                have = {c["id"] for c in deck}
+                for c in quiz_engine.generate_flashcards(more, n=12):
+                    fid = _card_id(c["front"])
+                    if fid not in have:
+                        deck.append({"id": fid, "front": c["front"], "back": c["back"],
+                                     "page": c.get("page"), "reps": 0, "ease": 2.5,
+                                     "interval": 0, "due": today})
+                        have.add(fid)
+                fresh = [c for c in deck if c.get("reps", 0) == 0]
+                session = (due + fresh)[:12]
 
     if not session:
         if not deck:
@@ -2196,7 +2226,20 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 # ---------- quiz ----------
 
-async def start_quiz(msg, cid, uid):
+def _local_quiz(chunks, kind, qn):
+    """Deterministic-free local quiz generation by kind (no LLM)."""
+    if kind == "tf":
+        return quiz_engine.generate_tf(chunks, n=qn)
+    if kind == "mix":
+        half = max(1, qn // 2)
+        qs = (quiz_engine.generate_quiz(chunks, n=half)
+              + quiz_engine.generate_tf(chunks, n=qn - half))
+        random.shuffle(qs)
+        return qs
+    return quiz_engine.generate_quiz(chunks, n=qn)
+
+
+async def start_quiz(msg, cid, uid, kind="mcq"):
     course = course_by_id(cid)
     qn = get_settings(user_rec(uid)).get("qn", 5)
     chunks = pick_quiz_chunks(cid, n=12 if (llm.available(CFG) and llm_quota_ok(uid)) else 26)
@@ -2209,14 +2252,22 @@ async def start_quiz(msg, cid, uid):
         try:
             u0 = user_rec(uid)
             questions = llm.make_quiz(chunks, course["name"], CFG, n=qn,
-                                      student_ctx=student_ctx(u0, cid, course["name"]))
+                                      student_ctx=student_ctx(u0, cid, course["name"]),
+                                      kind=kind)
             if questions:
                 llm_quota_bump(uid)
         except Exception as e:
             log.warning("gemini quiz failed: %s", e)
 
     if not questions:
-        questions = quiz_engine.generate_quiz(chunks, n=qn)
+        questions = _local_quiz(chunks, kind, qn)
+
+    if not questions:
+        # widen the net once with a big deterministic sample: a fresh course can
+        # dead-end on an unlucky random chunk pick
+        more = [d for d in ENGINE.docs if d["course"] == cid][:80]
+        if len(more) > len(chunks):
+            questions = _local_quiz(more, kind, qn)
 
     if not questions:
         await msg.reply_text("مش قادر أطلّع كويز كويس من الجزء ده 😕 جرّب تاني.")
@@ -2255,6 +2306,8 @@ async def send_next_quiz_question(msg, uid):
         return
     qq = questions[i]
     head = f"سؤال {i+1}/{len(questions)}"
+    if qq.get("type") == "tf":
+        head += " - صح ولا غلط؟"
     if qq.get("page"):
         head += f" (من حوالي صفحة {qq['page']})"
     await msg.reply_text(f"*{md_escape(head)}*\n\n{md_escape(str(qq['q']))}",
@@ -2273,8 +2326,8 @@ async def handle_quiz_answer(qmsg, uid, qidx, opt):
         return
     question = quiz["questions"][qidx]
     correct = question["answer"]
-    chosen_letter = "ABCD"[opt]
-    correct_letter = "ABCD"[correct]
+    chosen_letter = "ABCD"[opt] if 0 <= opt < 4 else "?"
+    correct_letter = "ABCD"[correct] if 0 <= correct < 4 else "?"
     if opt == correct:
         quiz["score"] += 1
         head = f"✅ صح يا بطل! ({chosen_letter})"

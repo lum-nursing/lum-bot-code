@@ -369,4 +369,41 @@ def _extrabtns():
 
 _extrabtns()
 
+def _quizkinds():
+    """QA for quiz type picker + tf/fillblank generation."""
+    chk = check
+    kb = bot.quiz_kind_keyboard("lib_1")
+    cds = [b.callback_data for row in kb.inline_keyboard for b in row]
+    for want in ("m:quiz:lib_1:mix", "m:quiz:lib_1:mcq", "m:quiz:lib_1:tf", "m:quiz:lib_1:fillblank"):
+        chk(f"picker has {want}", want in cds, str(cds))
+
+    # m:quiz:{cid} without kind shows picker, not a quiz
+    uid = 777010
+    class Q(FakeQuery):
+        pass
+    async def go():
+        q = Q("m:quiz:lib_1", uid)
+        upd = _t.SimpleNamespace(callback_query=q, effective_user=_t.SimpleNamespace(id=uid, full_name="x"))
+        await bot.on_button(upd, _t.SimpleNamespace())
+        chk("m:quiz without kind shows picker", any("نوع كويز" in e for e in q.edits), str(q.edits)[:100])
+    asyncio.run(go())
+
+    # generate_tf sanity (deterministic)
+    chunks = [
+        {"text": "Stroke volume is the amount of blood ejected by the left ventricle with each beat. Cardiac output is the volume pumped per minute.", "page": 12, "course": "c1"},
+        {"text": "Tachycardia is a heart rate above 100 beats per minute. Bradycardia is a heart rate below 60 beats per minute.", "page": 14, "course": "c1"},
+    ]
+    qs = bot.quiz_engine.generate_tf(chunks, n=4, seed=7)
+    chk("generate_tf returns valid", bool(qs) and all(len(x["options"]) == 2 and x["answer"] in (0, 1) for x in qs), str(qs)[:120])
+    chk("generate_tf explain holds true sentence", all(x["explain"] for x in qs), str(qs)[:120])
+
+    # llm normalization
+    items = bot.llm._norm_quiz_items([{"q": "ج", "answer": False, "page": 1}], "tf")
+    chk("norm tf false -> غلط", items and items[0]["answer"] == 1 and len(items[0]["options"]) == 2, str(items))
+
+    print("===== quizkinds: done =====")
+
+
+_quizkinds()
+
 sys.exit(FAIL[0])

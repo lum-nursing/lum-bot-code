@@ -22,6 +22,8 @@ AR_DEF = re.compile(
     r'([\u0621-\u064A][\u0621-\u064A ]{2,40}?)\s+(?:هو|هي|عبارة عن|يعني|تعرف بأنها|يُقصد به)\s+([^.;؟]{15,220})')
 NUM_FACT = re.compile(r'([^.;؟]{20,220}?\d+(?:[./]\d+)?(?:\s?(?:mg|mmHg|bpm|%|cm|kg|ml|weeks?|days?|hours?|°C|C|mm|g/dL|g|L|mL))\b[^.;؟]{0,80})')
 
+TF_OPTS = ["✅ صح", "❌ غلط"]
+
 MIN_TERM_LEN = 4
 BAD_ANSWER_START = tuple(w.lower() for w in (
     "the a an what which who explain ensure note describe list state define discuss there here "
@@ -109,6 +111,43 @@ def generate_flashcards(chunks, n=8, seed=None):
                 cards.append({"front": term, "back": defin, "page": page})
                 seen.add(term.lower())
     return cards[:n]
+
+
+def generate_tf(chunks, n=5, seed=None):
+    """True/False questions from definition sentences. False variants keep the
+    definition but swap the subject term for a distractor from the term bank."""
+    if seed is not None:
+        random.seed(seed)
+    en_terms, ar_terms = build_term_bank(chunks)
+    out = []
+    seen = set()
+    shuffled = list(chunks)
+    random.shuffle(shuffled)
+    for c in shuffled:
+        if len(out) >= n:
+            break
+        text, page = c["text"], c.get("page", 0)
+        for rx, joiner, bank in ((EN_DEF, "is", en_terms), (AR_DEF, "هو", ar_terms)):
+            for m in rx.finditer(text):
+                if len(out) >= n:
+                    break
+                term, rest = m.group(1).strip(), m.group(2).strip()
+                true_sent = f"{term} {joiner} {rest}."
+                if true_sent in seen or not _ok_term(term) or len(bank) < 2:
+                    continue
+                if random.random() < 0.5:
+                    stmt, ans = true_sent, 0
+                else:
+                    cand = [t for t in bank if t.lower() != term.lower()]
+                    if not cand:
+                        continue
+                    stmt = f"{random.choice(cand)} {joiner} {rest}."
+                    ans = 1
+                out.append({"q": stmt, "options": list(TF_OPTS), "answer": ans,
+                            "explain": true_sent, "page": page, "type": "tf"})
+                seen.add(true_sent)
+                break
+    return out[:n]
 
 
 def generate_quiz(chunks, n=5, seed=None):
