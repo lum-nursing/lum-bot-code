@@ -501,4 +501,70 @@ def _weeklyrep():
 
 _weeklyrep()
 
+def _planflow():
+    """QA for study-plan tracking (spec 11): done/defer/redistribute/nudge."""
+    chk = check
+    uid = 777040
+    u = bot.user_rec(uid)
+    if not any(c.get("id") == "c1" for c in bot.CFG.get("courses", [])):
+        bot.CFG.setdefault("courses", []).append({"id": "c1", "name": "اختبار"})
+    u["plan"] = {"course": "c1", "days": 7, "subject": None, "day": 1, "ts": 1}
+    bot.save_state()
+
+    class Q(FakeQuery):
+        pass
+
+    sent = []
+    class FakeBot:
+        async def send_message(self, chat_id, text, **kw):
+            sent.append((chat_id, text))
+
+    async def go():
+        # done advances the day
+        q = Q("plan:done", uid)
+        upd = _t.SimpleNamespace(callback_query=q, effective_user=_t.SimpleNamespace(id=uid, full_name="x"))
+        await bot.on_button(upd, _t.SimpleNamespace())
+        chk("plan:done advances day", bot.user_rec(uid)["plan"]["day"] == 2)
+        chk("plan:done encourages", any("يوم 2" in r for r in q.message.replies), str(q.message.replies)[:100])
+
+        # defer extends without punishment (llm unavailable path)
+        orig_avail = bot.llm.available
+        bot.llm.available = lambda cfg: False
+        try:
+            q = Q("plan:defer", uid)
+            upd = _t.SimpleNamespace(callback_query=q, effective_user=_t.SimpleNamespace(id=uid, full_name="x"))
+            await bot.on_button(upd, _t.SimpleNamespace())
+            p = bot.user_rec(uid)["plan"]
+            chk("plan:defer extends", p["days"] == 8 and p["day"] == 2, str(p))
+            chk("plan:defer friendly", any("اتمدت" in r for r in q.message.replies), str(q.message.replies)[:100])
+        finally:
+            bot.llm.available = orig_avail
+
+        # completion
+        u = bot.user_rec(uid)
+        u["plan"]["day"] = 8
+        bot.save_state()
+        q = Q("plan:done", uid)
+        upd = _t.SimpleNamespace(callback_query=q, effective_user=_t.SimpleNamespace(id=uid, full_name="x"))
+        await bot.on_button(upd, _t.SimpleNamespace())
+        chk("plan completes and clears", "plan" not in bot.user_rec(uid), str(bot.user_rec(uid).get("plan")))
+        chk("completion congrats", any("🏆" in r for r in q.message.replies), str(q.message.replies)[:100])
+
+        # daily nudge once per day
+        u = bot.user_rec(uid)
+        u["plan"] = {"course": "c1", "days": 5, "subject": None, "day": 3, "ts": 1}
+        u["exams"] = []
+        bot.save_state()
+        ctx = _t.SimpleNamespace(bot=FakeBot())
+        await bot.exam_reminder_job(ctx)
+        chk("plan nudge sent", any("خطة النهاردة" in t for _, t in sent), str(sent)[:120])
+        await bot.exam_reminder_job(ctx)
+        chk("nudge once a day", len([1 for _, t in sent if "خطة النهاردة" in t]) == 1, str(len(sent)))
+
+    asyncio.run(go())
+    print("===== planflow: done =====")
+
+
+_planflow()
+
 sys.exit(FAIL[0])

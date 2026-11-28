@@ -431,6 +431,13 @@ def qa_actions_keyboard(cid):
     return InlineKeyboardMarkup(rows)
 
 
+def plan_keyboard():
+    """Buttons under an active study plan (spec 11): done + defer."""
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("✅ أنجزت", callback_data="plan:done"),
+        InlineKeyboardButton("⏸️ تأجيل", callback_data="plan:defer")]])
+
+
 def quiz_kind_keyboard(cid):
     """Quiz type picker (spec: MCQ / true-false / fill-blank / mix)."""
     return InlineKeyboardMarkup([
@@ -761,6 +768,63 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         save_state()
         await q.edit_message_text(
             f"🌐 {tr_mod.MODES[mode]}\n\nابعت النص (عربي ← إنجليزي تلقائي) وأنا أترجمه 👇")
+        return
+
+    if data == "plan:done":
+        p = u.get("plan")
+        if not p:
+            await q.answer("مفيش خطة شغالة دلوقتي", show_alert=True)
+            return
+        p["day"] = p.get("day", 1) + 1
+        if p["day"] > p["days"]:
+            u.pop("plan", None)
+            save_state()
+            bg_state_sync()
+            await q.message.reply_text(
+                "🏆 خلصت خطة المذاكرة كلها! راجع غلطاتك وادخل الامتحان وانت مطمن يا دكتور.")
+            return
+        save_state()
+        bg_state_sync()
+        cname = (course_by_id(p["course"]) or {}).get("name", "")
+        await q.message.reply_text(
+            f"✅ برافو! اتقفل يوم {p['day']-1} من {p['days']} ({cname}).\n"
+            f"النهاردة يوم {p['day']} - بالتوفيق 💪",
+            reply_markup=plan_keyboard())
+        return
+
+    if data == "plan:defer":
+        p = u.get("plan")
+        if not p:
+            await q.answer("مفيش خطة شغالة دلوقتي", show_alert=True)
+            return
+        p["days"] += 1  # extend without punishing (spec 11)
+        save_state()
+        course = course_by_id(p["course"])
+        remaining = p["days"] - p.get("day", 1) + 1
+        if course and llm.available(CFG) and llm_quota_ok(uid):
+            await q.message.reply_text("تمام، ضفت يوم وبعيد توزيع الباقي… ⏳")
+            try:
+                chunks = pick_quiz_chunks(p["course"], n=10)
+                overview = "\n".join(d["text"][:400] for d in chunks[:10])
+                plan = llm.study_plan(
+                    course["name"], remaining, p.get("subject"),
+                    overview + "\n\nملحوظة مهمة: الطالب اتأخر يوم. أعد توزيع المهام الباقية "
+                               "بهدوء ومن غير ضغط ولا عقاب، وخلي الخطة واقعية.", CFG)
+                llm_quota_bump(uid)
+                save_state()
+                bg_state_sync()
+                await send_long(q.message, "🔄 الخطة بعد إعادة التوزيع:\n\n" + plan,
+                                reply_markup=plan_keyboard())
+            except Exception as e:
+                log.warning("plan reshuffle failed: %s", e)
+                await q.message.reply_text(
+                    f"اتأجل يوم وتمام ✅ الخطة اتمدت لـ {p['days']} يوم، كمل من يوم {p.get('day',1)} براحتك.",
+                    reply_markup=plan_keyboard())
+        else:
+            bg_state_sync()
+            await q.message.reply_text(
+                f"اتأجل يوم وتمام ✅ الخطة اتمدت لـ {p['days']} يوم، كمل من يوم {p.get('day',1)} براحتك.",
+                reply_markup=plan_keyboard())
         return
 
     if data == "saveqa":
@@ -1632,10 +1696,16 @@ async def make_study_plan(msg, cid, uid, days, exam_subject, thinking=None):
     try:
         plan = llm.study_plan(course["name"], days, exam_subject, overview, CFG)
         llm_quota_bump(uid)
+        user_rec(uid)["plan"] = {"course": cid, "days": days, "subject": exam_subject,
+                                 "day": 1, "ts": int(time.time())}
         save_state()
+        bg_state_sync()
         if thinking:
             await thinking.delete()
         await send_long(msg, plan)
+        await msg.reply_text(
+            "📌 دي خطتك. كل يوم تخلصه دوس ✅، ولو يوم فاتك دوس ⏸️ وأنا أظبطلك الباقي من غير أي زن.",
+            reply_markup=plan_keyboard())
     except Exception as e:
         log.warning("study plan failed: %s", e)
         if thinking:
@@ -1788,6 +1858,19 @@ async def exam_reminder_job(ctx):
                     changed = True
                 except Exception as e:
                     log.warning("exam reminder to %s failed: %s", uid_str, e)
+        p = u.get("plan")
+        if (p and p.get("day", 1) <= p.get("days", 0)
+                and p.get("last_nudge") != today.isoformat()):
+            try:
+                cname = (course_by_id(p["course"]) or {}).get("name", "")
+                await ctx.bot.send_message(
+                    int(uid_str),
+                    f"📅 خطة النهاردة: يوم {p.get('day',1)} من {p['days']} في {cname}. خلصت مهامك؟",
+                    reply_markup=plan_keyboard())
+                p["last_nudge"] = today.isoformat()
+                changed = True
+            except Exception as e:
+                log.warning("plan nudge to %s failed: %s", uid_str, e)
     if changed:
         save_state()
 
