@@ -173,6 +173,8 @@ async def main():
     check("reload answers admin", bool(upd.message.replies), upd.message.replies[-1][:50] if upd.message.replies else "")
 
     # voice note (real Gemini transcription path with fake audio bytes — expect graceful fail, not crash)
+    bot.user_rec(STUDENT)["ai_notice_ok"] = True  # privacy gate pre-accepted for this fixture
+    bot.save_state()
     class _V:
         file_id = "v1"; duration = 3
         async def get_file(self): return FakeFile(b"fake ogg")

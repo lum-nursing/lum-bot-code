@@ -30,6 +30,41 @@ import requests
 
 GEMINI_MODEL = "gemini-3.6-flash"
 GEMINI_FALLBACK_MODELS = ["gemini-3.5-flash", "gemini-3.5-flash-lite"]
+
+# --- privacy: strip personal data before anything leaves for an external AI API ---
+# Free-tier provider terms say content may be reviewed by humans and used to
+# improve their products, so no personal/secret data may cross this boundary.
+_PHONE_RX = re.compile(r'\+?[\d][\d\s\-()/.]{5,}\d')
+_DATE_RX = re.compile(r'\d{1,4}[\s/.\-]\d{1,2}[\s/.\-]\d{1,4}')
+_LABEL_RX = re.compile(
+    r'(?:الموبايل|موبايل|موب|تليفون|هاتف|واتساب|واتس|إيميل|ايميل|البريد الإلكتروني|'
+    r'البريد الالكتروني|بريد|العنوان|عنوان|رقم\s*قومي|الرقم\s*القومي|'
+    r'الاسم(?!\s*(?:العلمي|التجاري|الشائع|الكيميائي|الدوائي))|إسم|'
+    r'phone|mobile|e-?mail|address|whatsapp|tel)\s*[:：]\s*[^\n]{1,60}',
+    re.I)
+_EMAIL_RX = re.compile(r'[\w.+\-]+@[\w\-]+\.[\w.]+')
+_HANDLE_RX = re.compile(r'@[A-Za-z0-9_]{3,32}')
+
+
+def _phone_sub(m):
+    s = m.group(0)
+    if _DATE_RX.fullmatch(s.strip()):
+        return s
+    return "[بيانات محذوفة]" if sum(ch.isdigit() for ch in s) >= 8 else s
+
+
+def scrub_pii(text):
+    """Remove personal data (emails, phones, @handles, labeled contact/name
+    lines, national IDs) from text before it is sent to an external AI API."""
+    if not text:
+        return text
+    out = str(text)
+    out = _EMAIL_RX.sub("[بيانات محذوفة]", out)
+    out = _LABEL_RX.sub("[بيانات محذوفة]", out)
+    out = _HANDLE_RX.sub("[بيانات محذوفة]", out)
+    out = _PHONE_RX.sub(_phone_sub, out)
+    return out
+
 CLAUDE_API = "https://api.anthropic.com/v1/messages"
 DEFAULT_CLAUDE_MODEL = "claude-sonnet-4-5"
 
@@ -118,6 +153,7 @@ def _claude_call(prompt, key, model, timeout=40):
 
 def _call(prompt, cfg, timeout=40):
     """Single dispatch point for every AI feature. Provider comes from cfg."""
+    prompt = scrub_pii(prompt)  # privacy: no personal data leaves for any AI API
     if get_provider(cfg) == "claude":
         return _claude_call(prompt, get_claude_key(cfg),
                             cfg.get("claude_model") or DEFAULT_CLAUDE_MODEL, timeout)

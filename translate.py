@@ -22,6 +22,8 @@ def target_lang(text):
 
 
 def google_translate(text, target):
+    from llm import scrub_pii  # privacy: free Google endpoint gets no personal data
+    text = scrub_pii(text)
     r = requests.get(
         "https://translate.googleapis.com/translate_a/single",
         params={"client": "gtx", "sl": "auto", "tl": target, "dt": "t", "q": text},

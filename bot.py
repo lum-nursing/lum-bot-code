@@ -187,6 +187,26 @@ async def hf_backup_job(ctx):
         log.warning("hf backup job failed: %s", e)
 
 GEMINI_KEY = llm.get_key(CFG)
+
+AI_NOTICE = ("🔒 ملحوظة خصوصية (بتظهر مرة واحدة): البوت بيستخدم الذكاء الاصطناعي المجاني "
+             "من جوجل (Gemini) عشان يجاوب ويلخص ويعمل كويزات. اللي بتكتبه أو تسجّله بيتبعت "
+             "لجوجل وممكن يتراجع عندهم لتحسين الخدمة، فمتبعتش بيانات شخصية أو سرية "
+             "(أسماء مرضى، أرقام تليفونات، نتايج تحاليل…). إحنا بنمسح الإيميلات وأرقام "
+             "التليفونات تلقائيًا قبل أي إرسال 🙏")
+AI_NOTICE_VOICE = ("🔒 قبل أول فويس: صوتك نفسه بيتبعت لجوجل (Gemini المجاني) عشان يتحوّل "
+                   "لنص، وممكن يتراجع عندهم لتحسين الخدمة. متقولش في الفويس أي حاجة شخصية "
+                   "أو سرية. دوس «فهمت» مرة واحدة وكمّل عادي بعدها.")
+
+
+async def maybe_ai_notice(msg, u):
+    """One-time privacy note before a student's first AI-bound interaction.
+    Non-blocking: the answer still goes through; the flag marks it shown."""
+    if u.get("ai_notice_ok"):
+        return
+    u["ai_notice_ok"] = True
+    save_state()
+    await msg.reply_text(AI_NOTICE)
+
 DAILY_LLM_LIMIT = int(CFG.get("daily_llm_limit_per_user", 30))
 AUTO_APPROVE = bool(CFG.get("library_auto_approve", False))
 
@@ -720,6 +740,40 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     u = user_rec(uid)
     data = q.data or ""
 
+    if data == "aiok:voice":
+        # student accepted the one-time AI privacy notice from the voice gate
+        u["ai_notice_ok"] = True
+        pv = u.pop("pending_voice", None)
+        save_state()
+        if not pv:
+            await q.edit_message_text("اتسجّل ✅ ابعت الفويس في أي وقت 🎙")
+            return
+        if not GEMINI_KEY:
+            await q.edit_message_text("اتسجّل ✅ بس ميزة الفويس محتاجة مفتاح Gemini - مش متوصلة دلوقتي.")
+            return
+        if not llm_quota_ok(uid):
+            await q.edit_message_text(
+                f"اتسجّل ✅ بس وصلت للحد اليومي ({DAILY_LLM_LIMIT} سؤال) 🙏 بكرة يوم جديد!")
+            return
+        await q.edit_message_text("بسمعك… 🎧")
+        try:
+            vf = await ctx.bot.get_file(pv["file_id"])
+            vdata = await vf.download_as_bytearray()
+            vtext = llm.transcribe_audio(bytes(vdata), GEMINI_KEY)
+            llm_quota_bump(uid)
+        except Exception as e:
+            log.warning("transcription failed: %s", e)
+            await q.message.reply_text("مش سامعك كويس 😅 ابعت الفويس تاني أو اكتب سؤالك.")
+            return
+        u["last_voice"] = vtext[:1500]
+        save_state()
+        vkb = InlineKeyboardMarkup([[
+            InlineKeyboardButton("📝 عرض النص كامل", callback_data="vc:text"),
+            InlineKeyboardButton("🔁 إعادة التسجيل", callback_data="vc:retry")]])
+        await q.message.reply_text(f"🎙 سمعتك بتقول: «{vtext[:300]}»", reply_markup=vkb)
+        await answer_flow(q.message, uid, vtext)
+        return
+
     if data == "home":
         u.pop("pending", None)
         save_state()
@@ -1089,7 +1143,7 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             return
         await q.answer("بجهز الصوت… 🔊")
         try:
-            plain = re.sub(r"[*_`#>]", "", qa["a"])[:1500]
+            plain = llm.scrub_pii(re.sub(r"[*_`#>]", "", qa["a"]))[:1500]
             buf = io.BytesIO()
             await asyncio.to_thread(lambda: gTTS(text=plain, lang="ar").write_to_fp(buf))
             buf.seek(0)
@@ -2593,6 +2647,14 @@ async def on_voice(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             "ميزة الأسئلة بالصوت محتاجة مفتاح Gemini المجاني - لسه مش متوصلة 🎙\n"
             "اكتب سؤالك دلوقتي وهجاوبك عادي.")
         return
+    if not u.get("ai_notice_ok"):
+        # voice audio itself goes to the free Gemini API: ask once before the first send
+        u["pending_voice"] = {"file_id": update.message.voice.file_id}
+        save_state()
+        kb = InlineKeyboardMarkup([[
+            InlineKeyboardButton("✅ فهمت، كمّل", callback_data="aiok:voice")]])
+        await update.message.reply_text(AI_NOTICE_VOICE, reply_markup=kb)
+        return
     voice = update.message.voice
     if getattr(voice, "duration", 0) and voice.duration > 120:
         await update.message.reply_text("الفويس طويل أوي 🎙 خليها أقل من دقيقتين وابعتها تاني.")
@@ -2646,6 +2708,7 @@ async def answer_flow(msg, uid, text):
             await msg.reply_text(
                 f"وصلت للحد اليومي ({DAILY_LLM_LIMIT} سؤال) عشان الخدمة المجانية تفضل شغالة للكل 🙏 بكرة يوم جديد!")
             return
+        await maybe_ai_notice(msg, u)
         thinking = await msg.reply_text("بوضّحهالك… 🔍")
         try:
             ans = llm.clarify_point(qa["q"], qa["a"], text, CFG)
@@ -2696,6 +2759,7 @@ async def answer_flow(msg, uid, text):
             await msg.reply_text(
                 f"وصلت للحد اليومي ({DAILY_LLM_LIMIT} سؤال) عشان الخدمة المجانية تفضل شغالة للكل 🙏 بكرة يوم جديد!")
             return
+        await maybe_ai_notice(msg, u)
         thinking = await msg.reply_text("بفكر… 🤖")
         try:
             ans = llm.conv_chat(text, cv.get("msgs", []), conv_ctx_label(cv), CFG)
@@ -2719,6 +2783,7 @@ async def answer_flow(msg, uid, text):
             await msg.reply_text(
                 f"وصلت للحد اليومي ({DAILY_LLM_LIMIT} سؤال) عشان الخدمة المجانية تفضل شغالة للكل 🙏 بكرة يوم جديد!")
             return
+        await maybe_ai_notice(msg, u)
         thinking = await msg.reply_text("بفكر… 🤖")
         try:
             ans = llm.ai_chat(text, CFG)
@@ -2758,6 +2823,7 @@ async def answer_flow(msg, uid, text):
     thinking = await msg.reply_text("بدوّر في الملف… 📖")
 
     if llm.available(CFG) and llm_quota_ok(uid):
+        await maybe_ai_notice(msg, u)
         try:
             profile_for(u, cid)["asked"] += 1
             ans = llm.answer_question(text, hits, course["name"], CFG,
@@ -2853,6 +2919,7 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                     await update.message.reply_text(
                         f"وصلت للحد اليومي ({DAILY_LLM_LIMIT}) لأوضاع الـ AI 🙏 الترجمة السريعة مجانية من غير حد.")
                     return
+                await maybe_ai_notice(update.message, u)
                 out = tr_mod.ai_translate(text, mode, CFG)
                 llm_quota_bump(uid)
                 save_state()

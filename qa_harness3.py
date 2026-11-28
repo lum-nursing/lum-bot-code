@@ -896,5 +896,99 @@ def _printpdf():
 
 
 _printpdf()
+def _ainotice():
+    """QA for the privacy layer: PII scrub + one-time AI notice + voice consent gate."""
+    chk = check
+    t = ("موبايلي 01001234567 والإيميل a@b.com و @handle وجرعة 500 mg "
+         "يوم 28/11/2026 والاسم العلمي: Ibuprofen")
+    out = bot.llm.scrub_pii(t)
+    chk("scrub removes phone/email/handle",
+        all(x not in out for x in ("01001234567", "a@b.com", "@handle")), out[:150])
+    chk("scrub keeps dose/date/drug-name",
+        all(x in out for x in ("500 mg", "28/11/2026", "Ibuprofen")), out[:150])
+
+    orig_avail = bot.llm.available
+    orig_chat = getattr(bot.llm, "ai_chat", None)
+    orig_tr = getattr(bot.llm, "transcribe_audio", None)
+
+    uid = 777030
+    u = bot.user_rec(uid)
+    u.pop("ai_notice_ok", None)
+    bot.save_state()
+
+    async def go():
+        bot.llm.available = lambda cfg: True
+        bot.llm.ai_chat = lambda *a, **k: "إجابة AI تجريبية"
+        u["pending"] = {"kind": "ai"}
+        bot.save_state()
+        m = FakeMsg("سؤال عام")
+        await bot.answer_flow(m, uid, "سؤال عام")
+        chk("typed notice shown once", any("ملحوظة خصوصية" in r for r in m.replies),
+            str(m.replies)[:150])
+        chk("typed answer still delivered", any("إجابة AI تجريبية" in r for r in m.replies),
+            str(m.replies)[:150])
+        chk("notice flag set", bot.user_rec(uid).get("ai_notice_ok") is True)
+        u["pending"] = {"kind": "ai"}
+        bot.save_state()
+        m2 = FakeMsg("سؤال تاني")
+        await bot.answer_flow(m2, uid, "سؤال تاني")
+        chk("notice not repeated",
+            not any("ملحوظة خصوصية" in r for r in m2.replies), str(m2.replies)[:150])
+    asyncio.run(go())
+
+    uid2 = 777031
+    u2 = bot.user_rec(uid2)
+    u2.pop("ai_notice_ok", None)
+    u2.pop("pending_voice", None)
+    bot.save_state()
+
+    class _V:
+        file_id = "vfake1"
+        duration = 5
+        file_size = 1000
+
+    class _FB:
+        async def get_file(self, fid):
+            class F:
+                async def download_as_bytearray(self):
+                    return bytearray(b"ogg")
+            return F()
+
+    async def go2():
+        m = FakeMsg()
+        m.voice = _V()
+        upd = types.SimpleNamespace(
+            effective_user=types.SimpleNamespace(id=uid2, full_name="x"), message=m)
+        await bot.on_voice(upd, types.SimpleNamespace())
+        chk("voice gated before consent", any("قبل أول فويس" in r for r in m.replies),
+            str(m.replies)[:150])
+        chk("voice stashed for after consent",
+            (bot.user_rec(uid2).get("pending_voice") or {}).get("file_id") == "vfake1")
+
+        bot.llm.transcribe_audio = lambda *a, **k: "نص الفويس المقبول"
+        bot.llm.available = lambda cfg: False
+        q = FakeQuery("aiok:voice", uid2)
+        upd2 = types.SimpleNamespace(
+            callback_query=q, effective_user=types.SimpleNamespace(id=uid2, full_name="x"))
+        await bot.on_button(upd2, types.SimpleNamespace(bot=_FB()))
+        chk("consent flag set", bot.user_rec(uid2).get("ai_notice_ok") is True)
+        chk("voice processed after consent",
+            any("نص الفويس المقبول" in r for r in q.message.replies),
+            str(q.message.replies)[:150])
+        chk("pending_voice consumed", "pending_voice" not in bot.user_rec(uid2))
+    asyncio.run(go2())
+
+    bot.llm.available = orig_avail
+    if orig_chat is not None:
+        bot.llm.ai_chat = orig_chat
+    if orig_tr is not None:
+        bot.llm.transcribe_audio = orig_tr
+    for x in (777030, 777031):
+        bot.STATE["users"].pop(str(x), None)
+    bot.save_state()
+    print("===== ainotice: done =====")
+
+
+_ainotice()
 
 sys.exit(FAIL[0])
