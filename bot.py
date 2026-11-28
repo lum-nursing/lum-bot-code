@@ -2996,9 +2996,16 @@ def extract_any_text(path, name, mime):
     return ""
 
 
+IMAGE_BLOCKED_MSG = ("🔒 ترجمة الصور متقفلة حاليًا لحماية خصوصيتك: الصورة مينفعش نشيل منها البيانات الشخصية "
+                     "قبل ما تتبعت لأي AI خارجي. ابعت النص مكتوب وهيترجم فورًا ومجانًا ⚡")
+
+
 async def handle_translate_photo(update, uid):
     """Photo inside a translate flow: one fast vision call, translation back."""
     u = user_rec(uid)
+    if not llm.image_ai_allowed(CFG):
+        await update.message.reply_text(IMAGE_BLOCKED_MSG)
+        return
     if not llm.available(CFG):
         await update.message.reply_text(
             "ترجمة الصور محتاجة الـ AI وهو مش متوصل دلوقتي 😕 ابعت النص مكتوب وهيترجم فورًا.")
@@ -3033,6 +3040,9 @@ async def handle_translate_document(update, uid, doc):
         await update.message.reply_text("الملف كبير أوي (أكتر من 15 ميجا) 😅 ابعته أجزاء أو صور صفحات.")
         return
     if mime.startswith("image/"):
+        if not llm.image_ai_allowed(CFG):
+            await update.message.reply_text(IMAGE_BLOCKED_MSG)
+            return
         if not llm.available(CFG) or not llm_quota_ok(uid):
             await update.message.reply_text(
                 "ترجمة الصور محتاجة الـ AI ومش متاحة دلوقتي 😕 ابعت النص مكتوب وهيترجم فورًا.")
@@ -3073,11 +3083,12 @@ async def handle_translate_document(update, uid, doc):
             try:
                 out = tr_mod.google_translate_long(text, tr_mod.target_lang(text))
             except Exception:
-                if not (llm.available(CFG) and llm_quota_ok(uid)):
-                    raise
-                await maybe_ai_notice(update.message, u)
-                out = tr_mod.ai_translate(text[:3000], "lit", CFG)
-                llm_quota_bump(uid)
+                # privacy: extracted document text never fails over to the free AI
+                await thinking.delete()
+                await update.message.reply_text(
+                    "ترجمة جوجل السريعة مشغولة دلوقتي 😕 ملفات المستندات مبتتحولش للـ AI لحماية خصوصيتك. "
+                    "جرّب بعد دقيقة، أو ابعت النص مكتوب.")
+                return
         save_state()
         await thinking.delete()
         if len(out) <= 3500:

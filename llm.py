@@ -327,10 +327,18 @@ def transcribe_audio(data, key):
     return r.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
 
 
+def image_ai_allowed(cfg):
+    return bool((cfg or {}).get("allow_raw_image_ai", False))
+
+
 def translate_image(data, mime, cfg):
     """OCR + translate an image in one fast vision call (tg 30797389): lite
     model first for speed, then the usual fallbacks."""
     import base64
+    # privacy: a raw image cannot be PII-scrubbed, so it never goes to the
+    # free Gemini tier unless the owner explicitly opts in (cfg flag, default off)
+    if not image_ai_allowed(cfg):
+        raise RuntimeError("image translation to external AI is disabled (privacy)")
     key = get_key(cfg)
     prompt = ("استخرج النص اللي في الصورة دي. لو عربي ترجمه إنجليزي، ولو بأي لغة تانية "
               "ترجمه عربي. رد بالترجمة فقط من غير أي كلام زيادة، وخلي المصطلحات "
