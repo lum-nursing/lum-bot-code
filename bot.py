@@ -780,15 +780,30 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             txt += "\n⚠️ *نقط ضعفك (راجعها):*\n" + "\n".join(
                 f"• {md_escape(m)}" for m in p["mistakes"][-5:])
             txt += "\n\nالكويزات الجاية هتركّز عليهم تلقائي 😉"
+        errs = [e for e in u.get("errors", []) if e["course"] == cid]
+        repeated = [e for e in errs if e.get("times", 1) > 1]
+        if errs:
+            txt += f"\n\n🔁 سجل الأخطاء: {len(errs)} غلطة"
+            if repeated:
+                txt += f" ({len(repeated)} متكررة محتاجة علاج)"
         n_saved = len([s for s in (u.get("saved") or [])
                        if not cid or s.get("course") == cid])
         if n_saved:
-            txt += f"\n\n📌 عندك {n_saved} محفوظات"
+            txt += f"\n📌 عندك {n_saved} محفوظات"
+        kb_rows = []
+        if errs:
+            kb_rows.append([InlineKeyboardButton("📝 كويز علاجي لأخطائك",
+                                                 callback_data=f"m:remed:{cid}")])
+        kb_rows.append([InlineKeyboardButton("📌 اعرض المحفوظات", callback_data="saved:list")])
+        kb_rows.append([InlineKeyboardButton("⬅️ الرئيسية", callback_data="home")])
         await q.edit_message_text(
             txt, parse_mode="Markdown",
-            reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("📌 اعرض المحفوظات", callback_data="saved:list")],
-                [InlineKeyboardButton("⬅️ الرئيسية", callback_data="home")]]))
+            reply_markup=InlineKeyboardMarkup(kb_rows))
+        return
+
+    if data.startswith("m:remed:"):
+        cid = data.split(":", 2)[2]
+        await start_remedial_quiz(q.message, cid, uid)
         return
 
     if data.startswith("m:cram:"):
@@ -1543,6 +1558,65 @@ def record_quiz_result(u, cid, quiz):
                 p["mistakes"].append(stem)
     p["mistakes"] = p["mistakes"][-10:]
 
+
+def log_quiz_error(u, cid, question, chosen_idx):
+    """Classified error log (spec 8.1). Repeats increment a counter and get
+    flagged; single mistakes get a heuristic type. Feeds remedial quizzes."""
+    errors = u.setdefault("errors", [])
+    stem = str(question["q"])[:120]
+    for e in errors:
+        if e["stem"] == stem and e["course"] == cid:
+            e["times"] = e.get("times", 1) + 1
+            e["ts"] = int(time.time())
+            e["type"] = "خطأ متكرر - غالبًا نسيان أو خلط ثابت"
+            return
+    opts = question.get("options", [])
+    correct_idx = question.get("answer", 0)
+    chosen_txt = str(opts[chosen_idx])[:100] if 0 <= chosen_idx < len(opts) else "؟"
+    correct_txt = str(opts[correct_idx])[:100] if 0 <= correct_idx < len(opts) else "؟"
+    def _ws(s):
+        return set(re.findall(r"[A-Za-zء-ي]{4,}", s.lower()))
+    overlap = len(_ws(chosen_txt) & _ws(correct_txt))
+    etype = ("خلط بين مصطلحين متشابهين" if overlap >= 1
+             else "عدم فهم أو نسيان المعلومة")
+    errors.append({"stem": stem, "q": question, "course": cid,
+                   "chosen": chosen_txt, "correct": correct_txt,
+                   "type": etype, "times": 1, "ts": int(time.time())})
+    del errors[:-80]
+
+
+async def start_remedial_quiz(msg, cid, uid):
+    """Quiz built from the student's own logged mistakes (spec 9.2 اختبار علاجي),
+    options reshuffled so it tests memory not position."""
+    u = user_rec(uid)
+    errs = [e for e in u.get("errors", []) if e["course"] == cid]
+    if not errs:
+        await msg.reply_text("مفيش أخطاء مسجلة في المادة دي 🎉 اعمل كويز عادي الأول.")
+        return
+    qs, seen = [], set()
+    for e in sorted(errs, key=lambda x: (-x.get("times", 1), -x["ts"])):
+        if e["stem"] in seen:
+            continue
+        seen.add(e["stem"])
+        qq = dict(e["q"])
+        opts = list(qq.get("options", []))
+        if len(opts) >= 2:
+            order = list(range(len(opts)))
+            random.shuffle(order)
+            qq["options"] = [opts[i] for i in order]
+            qq["answer"] = order.index(qq.get("answer", 0))
+        qs.append(qq)
+        if len(qs) >= 5:
+            break
+    u["quiz"] = {"course": cid, "questions": qs, "idx": 0, "score": 0,
+                 "remedial": True}
+    STATE["stats"]["quizzes"] = STATE["stats"].get("quizzes", 0) + 1
+    save_state()
+    bg_state_sync()
+    await msg.reply_text(
+        f"📝 كويز علاجي: {len(qs)} أسئلة من اللي غلطت فيهم قبل كده (بترتيب اختيارات مختلف). يلا نعالجهم 💪")
+    await send_next_quiz_question(msg, uid)
+
 # ---------- flashcards (SM-2 spaced repetition) ----------
 
 def _card_id(front):
@@ -1958,6 +2032,7 @@ async def handle_quiz_answer(qmsg, uid, qidx, opt):
         head = f"✅ صح يا بطل! ({chosen_letter})"
     else:
         quiz.setdefault("wrong", []).append(qidx)
+        log_quiz_error(u, quiz["course"], question, opt)
         head = f"❌ غلط - الصح: ({correct_letter}) {md_escape(str(question['options'][correct])[:120])}"
     explain = question.get("explain", "")
     page = question.get("page", 0)

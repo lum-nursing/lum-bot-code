@@ -147,4 +147,50 @@ def _sm2():
 
 _sm2()
 
+
+# --- error log + remedial quiz (appended 4:26) ---
+def _errlog():
+    def chk(name, cond, detail=""):
+        if cond: PASS[0] += 1; print("PASS", name)
+        else: FAIL[0] += 1; print("FAIL:", name, "|", detail)
+    u = {}
+    qq = {"q": "ما هي وظيفة الـ insulin؟", "options": ["خفض سكر الدم", "رفع سكر الدم", "هضم البروتين", "نقل الأكسجين"], "answer": 0, "explain": "e", "page": 5}
+    bot.log_quiz_error(u, "c1", qq, 1)   # chose رفع vs خفض - word overlap على "سكر الدم"
+    e = u["errors"][0]
+    chk("error logged with type", "خلط بين مصطلحين" in e["type"], e["type"])
+    chk("error stores chosen/correct", e["chosen"].startswith("رفع") and e["correct"].startswith("خفض"))
+    qq2 = {"q": "جرعة الدواء كام؟", "options": ["5mg", "10mg", "15mg", "20mg"], "answer": 2, "page": 9}
+    bot.log_quiz_error(u, "c1", qq2, 0)
+    chk("no-overlap type", "عدم فهم" in u["errors"][1]["type"], u["errors"][1]["type"])
+    bot.log_quiz_error(u, "c1", qq, 1)   # same mistake again
+    chk("repeat increments + retypes", len(u["errors"]) == 2 and u["errors"][0]["times"] == 2
+        and "متكرر" in u["errors"][0]["type"], str(u["errors"][0]))
+
+    import asyncio as _a
+    class M:
+        def __init__(self): self.replies = []
+        async def reply_text(self, t, **kw): self.replies.append(t); return self
+    async def go():
+        uid = 777777
+        uu = bot.user_rec(uid)
+        uu["errors"] = u["errors"]
+        m = M()
+        await bot.start_remedial_quiz(m, "c1", uid)
+        chk("remedial session started", "quiz" in bot.user_rec(uid)
+            and len(bot.user_rec(uid)["quiz"]["questions"]) == 2, str(m.replies[:1]))
+        qs = bot.user_rec(uid)["quiz"]["questions"]
+        chk("remedial most-repeated first", qs[0]["q"].startswith("ما هي وظيفة"), qs[0]["q"][:30])
+        chk("remedial answer index remapped", 0 <= qs[0]["answer"] < len(qs[0]["options"]))
+        m2 = M()
+        await bot.start_remedial_quiz(m2, "c_empty", uid)
+        chk("remedial empty course message", any("مفيش أخطاء" in r for r in m2.replies))
+        bot.STATE["users"].pop(str(uid), None)
+        bot.save_state()
+    _a.get_event_loop().run_until_complete(go()) if False else None
+    import asyncio
+    asyncio.run(go())
+    print("===== errlog: done =====")
+
+_errlog()
+
 sys.exit(FAIL[0])
