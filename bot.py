@@ -426,13 +426,14 @@ def conv_open_text_kb(u, cv):
         who = "👤 إنت" if m["role"] == "user" else "👨‍🏫 دكتور المادة"
         last += f"{who}: {m['text'][:200]}\n\n"
     txt = (f"💬 *{md_escape(conv_title(cv))}*\n📌 {md_escape(conv_ctx_label(cv))}\n\n"
-           f"{last}اكتب رسالتك دلوقتي… واكتب /cancel لما تخلص.")
+           f"{last}اكتب رسالتك دلوقتي… ولو خلصت دوس «كل المحادثات» أو «الرئيسية».")
     save_lbl = "📌 إلغاء الحفظ" if cv.get("saved") else "💾 حفظ المحادثة"
     kb = InlineKeyboardMarkup([
         [InlineKeyboardButton("✏️ إعادة تسمية", callback_data=f"cv:r:{cv['id']}"),
          InlineKeyboardButton(save_lbl, callback_data=f"cv:s:{cv['id']}")],
         [InlineKeyboardButton("🗑 حذف المحادثة", callback_data=f"cv:d:{cv['id']}")],
-        [InlineKeyboardButton("⬅️ كل المحادثات", callback_data="cv:l")]])
+        [InlineKeyboardButton("⬅️ كل المحادثات", callback_data="cv:l")],
+        nav_home_row()])
     return txt, kb
 
 
@@ -445,13 +446,44 @@ def home_keyboard():
                  InlineKeyboardButton("📂 المكتبة", callback_data="lib")])
     rows.append([InlineKeyboardButton("⏳ امتحاناتي", callback_data="exams"),
                  InlineKeyboardButton("🃏 فلاش كاردز", callback_data="flash")])
-    rows.append([InlineKeyboardButton("🌐 ترجمة", callback_data="tr"),
+    rows.append([InlineKeyboardButton("⚡ ترجمة Google", callback_data="trg")])
+    rows.append([InlineKeyboardButton("🌐 أوضاع الترجمة", callback_data="tr"),
                  InlineKeyboardButton("💬 محادثات AI", callback_data="ai")])
     rows.append([InlineKeyboardButton("⚙️ إعداداتي", callback_data="settings")])
     return InlineKeyboardMarkup(rows)
 
 
 EXP_LEVELS = ["مختصر", "متوسط", "تفصيلي", "من الصفر"]
+
+
+# ---------- navigation helpers ----------
+# Mohamed (tg 30766123): every screen must let you go back, cancel, or bail
+# home - nobody should get trapped inside a flow.
+
+# Menu callbacks that abandon any pending input flow when they render.
+NAV_RESET = {"home", "settings", "ntf:cfg", "exams", "flash", "ai", "cv:l",
+             "tr", "tools", "lib", "saved:list"}
+
+
+def nav_home_row():
+    return [InlineKeyboardButton("⬅️ الرئيسية", callback_data="home")]
+
+
+def cancel_kbd(back):
+    """One-tap exit from a pending input prompt: back to the parent screen
+    (which clears the pending state) or straight home."""
+    if back == "home":
+        return InlineKeyboardMarkup([
+            [InlineKeyboardButton("❌ إلغاء", callback_data="home")]])
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("❌ إلغاء", callback_data=back)],
+        nav_home_row()])
+
+
+def is_english_course(course):
+    """The English subject (tg 30770338): flashcards stay English Q&A."""
+    name = (course or {}).get("name", "")
+    return bool(re.search(r"english|انجليزي|إنجليزي|انجلش", name, re.I))
 LANG_MODES = {"ar": "عربي (مصري)", "en": "English", "mix": "عربي + English terms"}
 
 
@@ -537,6 +569,7 @@ def ntf_keyboard(u):
     rows.append([InlineKeyboardButton(
         f"🕘 وقت التنبيه اليومي: {ntf_hour(u)}:00", callback_data="ntf:hour")])
     rows.append([InlineKeyboardButton("⬅️ الإعدادات", callback_data="settings")])
+    rows.append(nav_home_row())
     return InlineKeyboardMarkup(rows)
 
 
@@ -579,6 +612,7 @@ def qa_actions_keyboard(cid):
                      InlineKeyboardButton("🔊 اسمع الإجابة", callback_data="tts:ans")])
         rows.append([InlineKeyboardButton("📌 احفظها", callback_data="saveqa"),
                      InlineKeyboardButton("📚 اسأل سؤالًا آخر", callback_data="askanother")])
+    rows.append(nav_home_row())
     return InlineKeyboardMarkup(rows)
 
 
@@ -586,7 +620,8 @@ def plan_keyboard():
     """Buttons under an active study plan (spec 11): done + defer."""
     return InlineKeyboardMarkup([[
         InlineKeyboardButton("✅ أنجزت", callback_data="plan:done"),
-        InlineKeyboardButton("⏸️ تأجيل", callback_data="plan:defer")]])
+        InlineKeyboardButton("⏸️ تأجيل", callback_data="plan:defer")],
+        nav_home_row()])
 
 
 def quiz_kind_keyboard(cid):
@@ -596,6 +631,8 @@ def quiz_kind_keyboard(cid):
         [InlineKeyboardButton("🔘 اختيار من متعدد", callback_data=f"m:quiz:{cid}:mcq"),
          InlineKeyboardButton("✅❌ صح وغلط", callback_data=f"m:quiz:{cid}:tf")],
         [InlineKeyboardButton("✍️ املأ الفراغ", callback_data=f"m:quiz:{cid}:fillblank")],
+        [InlineKeyboardButton("⬅️ المادة", callback_data=f"c:{cid}")],
+        nav_home_row(),
     ])
 
 
@@ -608,9 +645,10 @@ def tr_keyboard():
 
 def quiz_options_keyboard(qidx, opts):
     letters = ["A", "B", "C", "D"]
-    return InlineKeyboardMarkup(
-        [[InlineKeyboardButton(f"{letters[i]}. {o}", callback_data=f"q:{qidx}:{i}")]
-         for i, o in enumerate(opts)])
+    rows = [[InlineKeyboardButton(f"{letters[i]}. {o}", callback_data=f"q:{qidx}:{i}")]
+            for i, o in enumerate(opts)]
+    rows.append([InlineKeyboardButton("❌ إنهاء الكويز", callback_data="q:quit")])
+    return InlineKeyboardMarkup(rows)
 
 
 # ---------- helpers ----------
@@ -656,6 +694,7 @@ WELCOME = ("أهلاً بيك في *LUM Nursing* 🎓\n\n"
            "• *🛠 أدوات PDF*: دمج، فصل، ضغط، تحويل، ترقيم، علامة مائية\n"
            "• *📂 المكتبة*: ارفع ملف يفيد الدفعة ودوّر في ملفات زمايلك\n"
            "• *⏳ امتحاناتي*: عداد تنازلي وتنبيه قبل كل امتحان\n\n"
+           "👨‍💻 تطوير: *محمد رمضان* (@M_R_G01)\n\n"
            "اختار من القائمة 👇")
 
 
@@ -740,6 +779,38 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     u = user_rec(uid)
     data = q.data or ""
 
+    # free navigation: landing on a menu screen abandons any input flow in
+    # progress, so nobody gets trapped mid-state (tg 30766123)
+    if data in NAV_RESET or (data.startswith("c:") and not data.startswith("cv:")):
+        if u.get("pending"):
+            u["pending"] = None
+            save_state()
+
+    if data == "cx":
+        # generic cancel: drop any pending input / voice gate and go home
+        u["pending"] = None
+        u.pop("pending_voice", None)
+        save_state()
+        await q.edit_message_text("اتلغت ✅", reply_markup=home_keyboard())
+        return
+
+    if data == "q:quit":
+        quiz = u.pop("quiz", None)
+        save_state()
+        note = (f"وقفنا الكويز ✅ وصلت لـ {quiz['score']} صح من {quiz['idx']} سؤال.\n"
+                "كويز جديد في أي وقت من «📝 كويزني».") if quiz else "مفيش كويز شغال 😄"
+        await q.edit_message_text(note, reply_markup=home_keyboard())
+        return
+
+    if data == "fc:quit":
+        fl = u.pop("flash", None)
+        save_state()
+        done = len(fl.get("ratings", [])) if fl else 0
+        note = (f"وقفنا المراجعة ✅ راجعت {done} كارت وتقدمك اتحفظ.\n"
+                "كمّل في أي وقت من «🃏 فلاش كاردز».") if fl else "مفيش مراجعة شغالة 😄"
+        await q.edit_message_text(note, reply_markup=home_keyboard())
+        return
+
     if data == "aiok:voice":
         # student accepted the one-time AI privacy notice from the voice gate
         u["ai_notice_ok"] = True
@@ -818,8 +889,7 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         save_state()
         await q.edit_message_text(
             "⏳ تسجيل امتحان جديد:\nاكتب اسم المادة (مثال: نسا وتوليد نظري):",
-            reply_markup=InlineKeyboardMarkup(
-                [[InlineKeyboardButton("❌ إلغاء", callback_data="exams")]]))
+            reply_markup=cancel_kbd("exams"))
         return
 
     if data == "ex:del":
@@ -828,6 +898,7 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                                       callback_data=f"ex:rm:{i}")]
                 for i, e in enumerate(exams)]
         rows.append([InlineKeyboardButton("⬅️ رجوع", callback_data="exams")])
+        rows.append(nav_home_row())
         await q.edit_message_text("اختار الامتحان اللي عايز تمسحه:",
                                   reply_markup=InlineKeyboardMarkup(rows))
         return
@@ -884,7 +955,8 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 [InlineKeyboardButton("❌ نسيت", callback_data="fc:r:0"),
                  InlineKeyboardButton("😐 صعبة", callback_data="fc:r:1")],
                 [InlineKeyboardButton("✅ جيدة", callback_data="fc:r:2"),
-                 InlineKeyboardButton("💪 سهلة", callback_data="fc:r:3")]]))
+                 InlineKeyboardButton("💪 سهلة", callback_data="fc:r:3")],
+                [InlineKeyboardButton("⏹ إنهاء المراجعة", callback_data="fc:quit")]]))
         return
 
     if data.startswith("fc:r:") or data in ("fc:know", "fc:dont"):
@@ -945,7 +1017,8 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         elif act == "r":
             u["pending"] = {"kind": "conv_rename", "id": cvid}
             save_state()
-            await q.edit_message_text("✏️ ابعت الاسم الجديد للمحادثة (أو /cancel):")
+            await q.edit_message_text("✏️ ابعت الاسم الجديد للمحادثة:",
+                                      reply_markup=cancel_kbd(f"cv:o:{cvid}"))
         elif act == "s":
             cv["saved"] = not cv.get("saved")
             save_state()
@@ -985,7 +1058,8 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         u["course"], u["pending"] = cid, {"kind": "ask"}
         save_state()
         await q.edit_message_text(
-            "اسأل براحتك 👇 (عربي أو إنجليزي) وهجيبلك الإجابة من الملف برقم الصفحة.")
+            "اسأل براحتك 👇 (عربي أو إنجليزي) وهجيبلك الإجابة من الملف برقم الصفحة.",
+            reply_markup=cancel_kbd(f"c:{cid}"))
         return
 
     if data.startswith("m:quiz:"):
@@ -1006,6 +1080,15 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                                   reply_markup=tr_keyboard())
         return
 
+    if data == "trg":
+        # instant Google translate, its own standalone button (tg 30781215)
+        u["pending"] = {"kind": "tr:g"}
+        save_state()
+        await q.edit_message_text(
+            "⚡ *ترجمة Google*\n\nابعت نص أو صورة أو ملف (PDF/Word) والترجمة هتظهر فورًا 👇",
+            parse_mode="Markdown", reply_markup=cancel_kbd("home"))
+        return
+
     if data.startswith("tr:"):
         mode = data.split(":")[1]
         if mode in tr_mod.AI_MODES and not llm.available(CFG):
@@ -1014,7 +1097,8 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         u["pending"] = {"kind": f"tr:{mode}"}
         save_state()
         await q.edit_message_text(
-            f"🌐 {tr_mod.MODES[mode]}\n\nابعت النص (عربي ← إنجليزي تلقائي) وأنا أترجمه 👇")
+            f"🌐 {tr_mod.MODES[mode]}\n\nابعت نص أو صورة أو ملف (PDF/Word) وأنا أترجمه 👇",
+            reply_markup=cancel_kbd("tr"))
         return
 
     if data == "plan:done":
@@ -1183,7 +1267,8 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             return
         u["pending"] = {"kind": "clarify"}
         save_state()
-        await q.message.reply_text("أنهي نقطة بالظبط مش واضحة؟ اكتبها وأنا أوضحهالك 🔍")
+        await q.message.reply_text("أنهي نقطة بالظبط مش واضحة؟ اكتبها وأنا أوضحهالك 🔍",
+                                   reply_markup=cancel_kbd("cx"))
         return
 
     if data == "askanother":
@@ -1224,7 +1309,8 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         u["pending"] = {"kind": f"sum:{cid}"}
         save_state()
         await q.edit_message_text(
-            f"📑 الملف من صفحة {pages[0]} لـ {pages[-1]}.\nاكتب الصفحات اللي عايز تلخصها (مثال: 10-15 أو 3,7):")
+            f"📑 الملف من صفحة {pages[0]} لـ {pages[-1]}.\nاكتب الصفحات اللي عايز تلخصها (مثال: 10-15 أو 3,7):",
+            reply_markup=cancel_kbd(f"c:{cid}"))
         return
 
     if data.startswith("m:printkey:"):
@@ -1347,7 +1433,8 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             u["pending"] = {"kind": f"plan:{cid}"}
             save_state()
             await q.edit_message_text(
-                "📅 مفيش امتحان مسجل للمادة دي. عايز خطة لكام يوم؟ (اكتب رقم، مثال: 14)")
+                "📅 مفيش امتحان مسجل للمادة دي. عايز خطة لكام يوم؟ (اكتب رقم، مثال: 14)",
+                reply_markup=cancel_kbd(f"c:{cid}"))
         return
 
     if data == "tools":
@@ -1380,7 +1467,8 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             text = flavor
         kb = [[InlineKeyboardButton("تم ✅ " + ("ادمج" if tool == "merge" else "حوّل"), callback_data="t:done")]] \
             if flavor in ("multi_pdf", "multi_img") else []
-        kb.append([InlineKeyboardButton("❌ إلغاء", callback_data="home")])
+        kb.append([InlineKeyboardButton("❌ إلغاء", callback_data="tools")])
+        kb.append(nav_home_row())
         await q.edit_message_text(text, reply_markup=InlineKeyboardMarkup(kb))
         return
 
@@ -1405,8 +1493,7 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             "ابعت الملف (يفضل PDF) وهيتضاف للمكتبة" +
             ("" if AUTO_APPROVE else " بعد مراجعة الإدمن 👌") +
             "\n\nلو PDF هيتفهرس كمان وتقدروا تذاكروا منه وتتكويزوا فيه.",
-            reply_markup=InlineKeyboardMarkup(
-                [[InlineKeyboardButton("❌ إلغاء", callback_data="lib")]]))
+            reply_markup=cancel_kbd("lib"))
         return
 
     if data.startswith("lib:get:"):
@@ -1476,7 +1563,8 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         u["pending"] = {"kind": "libsearch"}
         save_state()
         await q.edit_message_text(
-            "🔍 ابعت كلمة البحث: اسم ملف، اسم مادة، أو أي كلمة جوه الملفات نفسها. (أو /cancel)")
+            "🔍 ابعت كلمة البحث: اسم ملف، اسم مادة، أو أي كلمة جوه الملفات نفسها.",
+            reply_markup=cancel_kbd("lib"))
         return
 
     if data.startswith("lib:srt:"):
@@ -1635,6 +1723,7 @@ def lib_search_text_kb(query, sort="rel"):
                  InlineKeyboardButton("الأعلى تقييمًا", callback_data="lib:srt:rate")])
     rows.append([InlineKeyboardButton("🔍 بحث جديد", callback_data="lib:search"),
                  InlineKeyboardButton("⬅️ المكتبة", callback_data="lib")])
+    rows.append(nav_home_row())
     return "\n".join(lines), InlineKeyboardMarkup(rows), len(res)
 
 
@@ -1678,6 +1767,7 @@ async def show_lib_mod(msg, uid, edit=None):
     if pend:
         lines.append("\nالمعلق بيظهر في رسايل المراجعة اللي وصلتك (موافق/ارفض/طلب تعديل).")
     rows.append([InlineKeyboardButton("⬅️ المكتبة", callback_data="lib")])
+    rows.append(nav_home_row())
     kb = InlineKeyboardMarkup(rows)
     text = "\n".join(lines)
     if edit:
@@ -1844,7 +1934,10 @@ async def handle_tool_document(update: Update, uid, doc):
         pend.setdefault("files", []).append(local)
         save_state()
         await update.message.reply_text(
-            f"وصل الملف رقم {len(pend['files'])} ✅ ابعت اللي بعده، أو دوس «تم ✅ ادمج» لو خلصت.")
+            f"وصل الملف رقم {len(pend['files'])} ✅ ابعت اللي بعده، أو دوس «تم ✅ ادمج» لو خلصت.",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("تم ✅ ادمج", callback_data="t:done"),
+                 InlineKeyboardButton("❌ إلغاء", callback_data="tools")]]))
         return
 
     if tool in PARAM_PROMPTS:
@@ -1856,7 +1949,8 @@ async def handle_tool_document(update: Update, uid, doc):
                 extra = f" (الملف فيه {pdf_tools.page_count(local)} صفحة)"
             except Exception:
                 pass
-        await update.message.reply_text(f"وصل ✅{extra}\n{PARAM_PROMPTS[tool]}")
+        await update.message.reply_text(f"وصل ✅{extra}\n{PARAM_PROMPTS[tool]}",
+                                        reply_markup=cancel_kbd("tools"))
         return
 
     # no-param tools: process immediately
@@ -2076,7 +2170,8 @@ async def handle_exam_text(update: Update, uid, text):
         u["pending"] = {"kind": "exam:date", "subject": text}
         save_state()
         await update.message.reply_text(
-            "تمام 👌 دلوقتي اكتب تاريخ الامتحان (مثال: 15/12 أو 15 ديسمبر):")
+            "تمام 👌 دلوقتي اكتب تاريخ الامتحان (مثال: 15/12 أو 15 ديسمبر):",
+            reply_markup=cancel_kbd("exams"))
         return True
     if kind == "exam:date":
         try:
@@ -2100,6 +2195,7 @@ async def handle_exam_text(update: Update, uid, text):
 
 
 async def summarize_pages_flow(update, uid, cid, text):
+    u = user_rec(uid)
     course = course_by_id(cid)
     pages_avail = sorted({d["page"] for d in ENGINE.docs if d["course"] == cid})
     if not pages_avail:
@@ -2171,7 +2267,8 @@ def print_settings_text_kb(u, cid):
         [InlineKeyboardButton("10 أسئلة", callback_data=f"m:print2:{cid}:10"),
          InlineKeyboardButton("20 سؤال", callback_data=f"m:print2:{cid}:20")],
         [InlineKeyboardButton(key_lbl, callback_data=f"m:printkey:{cid}")],
-        [InlineKeyboardButton("⬅️ المادة", callback_data=f"c:{cid}")]])
+        [InlineKeyboardButton("⬅️ المادة", callback_data=f"c:{cid}")],
+        nav_home_row()])
     return txt, kb
 
 
@@ -2549,7 +2646,11 @@ async def start_flash(msg, cid, uid):
             cards = []
             if llm.available(CFG) and llm_quota_ok(uid):
                 try:
-                    cards = llm.make_flashcards(chunks, course["name"], CFG, n=8)
+                    # English subject (tg 30770338): cards stay English Q&A
+                    # from the source only, colloquial clarification allowed
+                    make_cards = (llm.make_flashcards_en if is_english_course(course)
+                                  else llm.make_flashcards)
+                    cards = make_cards(chunks, course["name"], CFG, n=8)
                     if cards:
                         llm_quota_bump(uid)
                 except Exception as e:
@@ -2633,8 +2734,9 @@ async def send_next_flash(msg, uid):
     await msg.reply_text(
         f"🏏 كارت {i+1}/{len(cards)}\n\n*{md_escape(card['front'])}*\n\n_فكر في الإجابة الأول…_",
         parse_mode="Markdown",
-        reply_markup=InlineKeyboardMarkup(
-            [[InlineKeyboardButton("👁 أظهر الإجابة", callback_data="fc:show")]]))
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("👁 أظهر الإجابة", callback_data="fc:show")],
+            [InlineKeyboardButton("⏹ إنهاء المراجعة", callback_data="fc:quit")]]))
 
 
 # ---------- voice ----------
@@ -2651,8 +2753,9 @@ async def on_voice(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         # voice audio itself goes to the free Gemini API: ask once before the first send
         u["pending_voice"] = {"file_id": update.message.voice.file_id}
         save_state()
-        kb = InlineKeyboardMarkup([[
-            InlineKeyboardButton("✅ فهمت، كمّل", callback_data="aiok:voice")]])
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("✅ فهمت، كمّل", callback_data="aiok:voice")],
+            [InlineKeyboardButton("❌ لأ، بلاش", callback_data="cx")]])
         await update.message.reply_text(AI_NOTICE_VOICE, reply_markup=kb)
         return
     voice = update.message.voice
@@ -2775,7 +2878,11 @@ async def answer_flow(msg, uid, text):
         except Exception as e:
             log.warning("conv chat failed: %s", e)
             await thinking.delete()
-            await msg.reply_text("حصلت مشكلة مؤقتة 😕 جرّب تاني.")
+            # keep the conversation pending so a retry just continues (tg 30781215)
+            await msg.reply_text(
+                "الـ AI ضغطه عالي دلوقتي 😅 ابعت رسالتك تاني بعد شوية وهكمل معاك على طول.\n"
+                "ولو سؤالك في مادة، اسأل في الملف من القايمة وهجيبلك الإجابة منه برقم الصفحة 📚",
+                reply_markup=home_keyboard())
         return
 
     if pend.get("kind") == "ai":
@@ -2795,7 +2902,10 @@ async def answer_flow(msg, uid, text):
         except Exception as e:
             log.warning("ai chat failed: %s", e)
             await thinking.delete()
-            await msg.reply_text("حصلت مشكلة مؤقتة 😕 جرّب تاني.")
+            await msg.reply_text(
+                "الـ AI ضغطه عالي دلوقتي 😅 ابعت سؤالك تاني بعد شوية.\n"
+                "ولو سؤال مذاكرة، اسأل في الملف من القايمة وهجيبلك الإجابة منه برقم الصفحة 📚",
+                reply_markup=home_keyboard())
         return
 
     cid = u.get("course")
@@ -2849,10 +2959,163 @@ async def answer_flow(msg, uid, text):
                     reply_markup=qa_actions_keyboard(cid))
 
 
+# ---------- translate any input (tg 30797389) ----------
+
+def docx_text(path):
+    """Dependency-free .docx text extraction (docx is a zip of XML)."""
+    import zipfile
+    try:
+        with zipfile.ZipFile(path) as z:
+            xml = z.read("word/document.xml").decode("utf-8", "ignore")
+        xml = re.sub(r"</w:p>", "\n", xml)
+        return re.sub(r"<[^>]+>", "", xml)
+    except Exception:
+        return ""
+
+
+def extract_any_text(path, name, mime):
+    lower = (name or "").lower()
+    if lower.endswith(".pdf") or mime == "application/pdf":
+        out_txt = path + ".txt"
+        try:
+            pdf_tools.extract_text(path, out_txt)
+            with open(out_txt, encoding="utf-8", errors="ignore") as fh:
+                return fh.read()
+        except Exception:
+            return ""
+        finally:
+            try:
+                os.remove(out_txt)
+            except OSError:
+                pass
+    if lower.endswith((".txt", ".md", ".csv")) or (mime or "").startswith("text/"):
+        with open(path, encoding="utf-8", errors="ignore") as fh:
+            return fh.read()
+    if lower.endswith(".docx"):
+        return docx_text(path)
+    return ""
+
+
+async def handle_translate_photo(update, uid):
+    """Photo inside a translate flow: one fast vision call, translation back."""
+    u = user_rec(uid)
+    if not llm.available(CFG):
+        await update.message.reply_text(
+            "ترجمة الصور محتاجة الـ AI وهو مش متوصل دلوقتي 😕 ابعت النص مكتوب وهيترجم فورًا.")
+        return
+    if not llm_quota_ok(uid):
+        await update.message.reply_text(
+            f"وصلت للحد اليومي ({DAILY_LLM_LIMIT}) لخصائص الـ AI 🙏 ابعت النص مكتوب - ترجمة النصوص فورية ومن غير حد.")
+        return
+    thinking = await update.message.reply_text("بقرا الصورة وبترجم… ⚡")
+    try:
+        photo = update.message.photo[-1]
+        data = await (await photo.get_file()).download_as_bytearray()
+        await maybe_ai_notice(update.message, u)
+        out = llm.translate_image(bytes(data), "image/jpeg", CFG)
+        llm_quota_bump(uid)
+        save_state()
+        await thinking.delete()
+        await send_long(update.message, "🌐 الترجمة:\n\n" + out)
+    except Exception as e:
+        log.warning("photo translate failed: %s", e)
+        await thinking.delete()
+        await update.message.reply_text("مش قادر أقرا الصورة دي 😕 ابعتها أوضح أو اكتب النص.")
+
+
+async def handle_translate_document(update, uid, doc):
+    """File inside a translate flow: extract text (PDF/Word/txt) or vision for
+    images, translate fast, reply inline or as a translated .txt."""
+    u = user_rec(uid)
+    name = doc.file_name or ""
+    mime = doc.mime_type or ""
+    if (doc.file_size or 0) > 15 * 1024 * 1024:
+        await update.message.reply_text("الملف كبير أوي (أكتر من 15 ميجا) 😅 ابعته أجزاء أو صور صفحات.")
+        return
+    if mime.startswith("image/"):
+        if not llm.available(CFG) or not llm_quota_ok(uid):
+            await update.message.reply_text(
+                "ترجمة الصور محتاجة الـ AI ومش متاحة دلوقتي 😕 ابعت النص مكتوب وهيترجم فورًا.")
+            return
+        thinking = await update.message.reply_text("بقرا الصورة وبترجم… ⚡")
+        try:
+            data = await (await doc.get_file()).download_as_bytearray()
+            await maybe_ai_notice(update.message, u)
+            out = llm.translate_image(bytes(data), mime, CFG)
+            llm_quota_bump(uid)
+            save_state()
+            await thinking.delete()
+            await send_long(update.message, "🌐 الترجمة:\n\n" + out)
+        except Exception as e:
+            log.warning("image-doc translate failed: %s", e)
+            await thinking.delete()
+            await update.message.reply_text("مش قادر أقرا الصورة دي 😕 جرّب صيغة تانية.")
+        return
+    thinking = await update.message.reply_text("بترجم الملف… ⚡")
+    local = os.path.join(TMP_DIR, f"tr_{uid}_{int(time.time()*1000)}_" +
+                         re.sub(r"[^\w.]", "_", name or "file"))
+    try:
+        await (await doc.get_file()).download_to_drive(local)
+        text = extract_any_text(local, name, mime)
+        if not text.strip():
+            await thinking.delete()
+            await update.message.reply_text(
+                "مش لاقي نص أترجمه في الملف ده 😕 لو PDF سكان/صور، ابعت صورة الصفحة وهترجمها.")
+            return
+        mode = ((u.get("pending") or {}).get("kind") or "tr:g").split(":")[1]
+        text = text[:60000]
+        if mode in tr_mod.AI_MODES and len(text) <= 3000 \
+                and llm.available(CFG) and llm_quota_ok(uid):
+            await maybe_ai_notice(update.message, u)
+            out = tr_mod.ai_translate(text, mode, CFG)
+            llm_quota_bump(uid)
+        else:
+            try:
+                out = tr_mod.google_translate_long(text, tr_mod.target_lang(text))
+            except Exception:
+                if not (llm.available(CFG) and llm_quota_ok(uid)):
+                    raise
+                await maybe_ai_notice(update.message, u)
+                out = tr_mod.ai_translate(text[:3000], "lit", CFG)
+                llm_quota_bump(uid)
+        save_state()
+        await thinking.delete()
+        if len(out) <= 3500:
+            await send_long(update.message, "🌐 الترجمة:\n\n" + out)
+        else:
+            out_path = local + ".translated.txt"
+            with open(out_path, "w", encoding="utf-8") as fh:
+                fh.write(out)
+            base = os.path.splitext(os.path.basename(name or "file"))[0]
+            with open(out_path, "rb") as fh:
+                await update.message.reply_document(
+                    fh, filename=base + "_مترجم.txt",
+                    caption="🌐 ترجمة الملف كاملة ✅")
+            try:
+                os.remove(out_path)
+            except OSError:
+                pass
+    except Exception as e:
+        log.warning("doc translate failed: %s", e)
+        try:
+            await thinking.delete()
+        except Exception:
+            pass
+        await update.message.reply_text("حصلت مشكلة في ترجمة الملف 😕 جرّب تاني أو ابعت النص على طول.")
+    finally:
+        try:
+            os.remove(local)
+        except OSError:
+            pass
+
+
 async def on_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
     u = user_rec(uid)
     pend = u.get("pending") or {}
+    if pend.get("kind", "").startswith("tr:"):
+        await handle_translate_photo(update, uid)
+        return
     if pend.get("kind") != "tool:img2pdf":
         return
     photo = update.message.photo[-1]
@@ -2877,6 +3140,9 @@ async def on_document(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if kind == "lib:upload":
         await handle_library_upload(update, ctx, uid, doc)
         return
+    if kind.startswith("tr:"):
+        await handle_translate_document(update, uid, doc)
+        return
     if kind.startswith("toolparam:"):
         await update.message.reply_text("أنا مستني إدخال نص مش ملف 😄 (أو /cancel)")
         return
@@ -2888,6 +3154,7 @@ async def on_document(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         reply_markup=InlineKeyboardMarkup([
             [InlineKeyboardButton("🛠 أدوات PDF", callback_data="tools"),
              InlineKeyboardButton("📂 ارفعه للمكتبة", callback_data="lib:up")],
+            nav_home_row(),
         ]))
 
 
@@ -2924,7 +3191,17 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 llm_quota_bump(uid)
                 save_state()
             else:
-                out = tr_mod.google_translate(text, tr_mod.target_lang(text))
+                try:
+                    out = tr_mod.google_translate(text, tr_mod.target_lang(text))
+                except Exception:
+                    if not (llm.available(CFG) and llm_quota_ok(uid)):
+                        raise
+                    # Google free endpoint rate-limited us: fall back to the AI
+                    # translator so the feature stays up (tg 30800733)
+                    await maybe_ai_notice(update.message, u)
+                    out = tr_mod.ai_translate(text, "lit", CFG)
+                    llm_quota_bump(uid)
+                    save_state()
             await thinking.delete()
             await send_long(update.message, "🌐 الترجمة:\n\n" + out)
         except Exception as e:

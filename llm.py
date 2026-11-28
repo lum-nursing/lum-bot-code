@@ -25,6 +25,7 @@ medical terms stay in English.
 import json
 import os
 import re
+import time
 
 import requests
 
@@ -101,7 +102,7 @@ def available(cfg):
     return bool(get_key(cfg))
 
 
-def _gemini_call(prompt, key, timeout=40):
+def _gemini_call(prompt, key, timeout=30):
     body = {"contents": [{"parts": [{"text": prompt}]}],
             "generationConfig": {"temperature": 0.5, "maxOutputTokens": 2048,
                                  "thinkingConfig": {"thinkingBudget": 0}}}
@@ -112,25 +113,35 @@ def _gemini_call(prompt, key, timeout=40):
         bodies = [body, {k: v for k, v in body.items() if k != "generationConfig"} | {
             "generationConfig": {k2: v2 for k2, v2 in body["generationConfig"].items()
                                  if k2 != "thinkingConfig"}}]
-        for b in bodies:
-            try:
-                r = requests.post(api, params={"key": key}, json=b, timeout=timeout)
-                if r.status_code == 400 and b is bodies[0]:
-                    continue  # retry without thinkingConfig
-                if r.status_code != 200:
-                    # never log r.url or the raw HTTPError here: both carry the API key
-                    last_err = f"{model}: HTTP {r.status_code}"
+        # one in-model retry on transient failures (429/5xx/network/empty) so a
+        # momentary quota burst doesn't kill the feature (tg 30781215)
+        for attempt in (1, 2):
+            retriable = False
+            for b in bodies:
+                try:
+                    r = requests.post(api, params={"key": key}, json=b, timeout=timeout)
+                    if r.status_code == 400 and b is bodies[0]:
+                        continue  # retry without thinkingConfig
+                    if r.status_code != 200:
+                        # never log r.url or the raw HTTPError here: both carry the API key
+                        last_err = f"{model}: HTTP {r.status_code}"
+                        retriable = r.status_code in (429, 500, 502, 503, 504)
+                        break
+                    data = r.json()
+                    cand = data["candidates"][0]
+                    text = "".join(p.get("text", "") for p in cand.get("content", {}).get("parts", []))
+                    if text.strip():
+                        return text
+                    last_err = f"{model}: empty response ({cand.get('finishReason')})"
+                    retriable = True
                     break
-                data = r.json()
-                cand = data["candidates"][0]
-                text = "".join(p.get("text", "") for p in cand.get("content", {}).get("parts", []))
-                if text.strip():
-                    return text
-                last_err = f"{model}: empty response ({cand.get('finishReason')})"
+                except requests.RequestException as e:
+                    last_err = f"{model}: {type(e).__name__}"
+                    retriable = True
+                    break
+            if not retriable or attempt == 2:
                 break
-            except requests.RequestException as e:
-                last_err = f"{model}: {type(e).__name__}"
-                break
+            time.sleep(1.5)
         continue
     raise RuntimeError(f"all gemini models failed: {last_err}")
 
@@ -312,19 +323,41 @@ def transcribe_audio(data, key):
     return r.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
 
 
-def make_flashcards(chunks, course_name, cfg, n=8):
-    """Generate n flashcards (front/back) from chunks. Returns list or []."""
-    ctx = "\n\n".join(f"[صفحة {c['page']}]\n{c['text']}" for c in chunks[:6])
-    prompt = f"""إنت دكتور مادة جامعي بتعمل Flashcards مراجعة سريعة لطلبة تمريض من ملف "{course_name}".
-اعمل {n} كارت من المقاطع دي بس: وش الكارت مصطلح أو سؤال قصير، وضهره التعريف/الإجابة في سطر أو اتنين بالمصري والمصطلح English.
-رد بصيغة JSON فقط من غير أي كلام زيادة:
-[{{"front": "المصطلح أو السؤال", "back": "الإجابة المختصرة", "page": 12}}]
+def translate_image(data, mime, cfg):
+    """OCR + translate an image in one fast vision call (tg 30797389): lite
+    model first for speed, then the usual fallbacks."""
+    import base64
+    key = get_key(cfg)
+    prompt = ("استخرج النص اللي في الصورة دي. لو عربي ترجمه إنجليزي، ولو بأي لغة تانية "
+              "ترجمه عربي. رد بالترجمة فقط من غير أي كلام زيادة، وخلي المصطلحات "
+              "العلمية والطبية English زي ما هي.")
+    parts = [{"text": prompt},
+             {"inline_data": {"mime_type": mime or "image/jpeg",
+                              "data": base64.b64encode(data).decode()}}]
+    last_err = None
+    for model in [GEMINI_FALLBACK_MODELS[-1], GEMINI_MODEL, GEMINI_FALLBACK_MODELS[0]]:
+        api = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        try:
+            r = requests.post(api, params={"key": key},
+                              json={"contents": [{"parts": parts}],
+                                    "generationConfig": {"temperature": 0.2,
+                                                         "maxOutputTokens": 2048}},
+                              timeout=45)
+            if r.status_code != 200:
+                last_err = f"{model}: HTTP {r.status_code}"
+                continue
+            cand = r.json()["candidates"][0]
+            text = "".join(p.get("text", "")
+                           for p in cand.get("content", {}).get("parts", []))
+            if text.strip():
+                return text.strip()
+            last_err = f"{model}: empty"
+        except requests.RequestException as e:
+            last_err = f"{model}: {type(e).__name__}"
+    raise RuntimeError(f"translate_image failed: {last_err}")
 
-المقاطع:
-{ctx}
 
-JSON:"""
-    raw = _call(prompt, cfg)
+def _parse_card_items(raw):
     m = re.search(r'\[.*\]', raw, re.S)
     if not m:
         return []
@@ -341,6 +374,41 @@ JSON:"""
         except (KeyError, TypeError, ValueError):
             continue
     return out
+
+
+def make_flashcards(chunks, course_name, cfg, n=8):
+    """Generate n flashcards (front/back) from chunks. Returns list or []."""
+    ctx = "\n\n".join(f"[صفحة {c['page']}]\n{c['text']}" for c in chunks[:6])
+    prompt = f"""إنت دكتور مادة جامعي بتعمل Flashcards مراجعة سريعة لطلبة تمريض من ملف "{course_name}".
+اعمل {n} كارت من المقاطع دي بس: وش الكارت مصطلح أو سؤال قصير، وضهره التعريف/الإجابة في سطر أو اتنين بالمصري والمصطلح English.
+رد بصيغة JSON فقط من غير أي كلام زيادة:
+[{{"front": "المصطلح أو السؤال", "back": "الإجابة المختصرة", "page": 12}}]
+
+المقاطع:
+{ctx}
+
+JSON:"""
+    return _parse_card_items(_call(prompt, cfg))
+
+
+def make_flashcards_en(chunks, course_name, cfg, n=8):
+    """Flashcards for the English subject: question and answer in English,
+    strictly from the source passages (no outside knowledge); if the answer
+    needs clarification, append a simple Egyptian-colloquial explanation.
+    (Mohamed, tg 30770338)"""
+    ctx = "\n\n".join(f"[page {c['page']}]\n{c['text']}" for c in chunks[:6])
+    prompt = f"""You are a university professor making revision flashcards for nursing students from the file "{course_name}".
+Make {n} cards using ONLY the passages below - no outside knowledge:
+- "front": a short question in English.
+- "back": the answer in English, taken strictly from the passages. If the answer needs clarification, end it with a new line starting with "يعني بالبلدي:" followed by a short simple Egyptian-Arabic explanation.
+Reply with JSON only, no extra text:
+[{{"front": "English question", "back": "English answer from the source", "page": 12}}]
+
+Passages:
+{ctx}
+
+JSON:"""
+    return _parse_card_items(_call(prompt, cfg))
 
 
 TF_OPTS = ["✅ صح", "❌ غلط"]

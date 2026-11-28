@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Translation section: fast Google translate (free, no key) + Gemini AI modes."""
 import re
+import time
 
 import requests
 
@@ -24,13 +25,50 @@ def target_lang(text):
 def google_translate(text, target):
     from llm import scrub_pii  # privacy: free Google endpoint gets no personal data
     text = scrub_pii(text)
-    r = requests.get(
-        "https://translate.googleapis.com/translate_a/single",
-        params={"client": "gtx", "sl": "auto", "tl": target, "dt": "t", "q": text},
-        timeout=20)
-    r.raise_for_status()
-    data = r.json()
-    return "".join(seg[0] for seg in data[0] if seg and seg[0])
+    # Render's datacenter IP gets burst-429s from the free endpoint; short
+    # backoff absorbs them (live incident tg 30800733)
+    last = None
+    for wait in (0, 1.5, 3.0):
+        if wait:
+            time.sleep(wait)
+        try:
+            r = requests.get(
+                "https://translate.googleapis.com/translate_a/single",
+                params={"client": "gtx", "sl": "auto", "tl": target, "dt": "t", "q": text},
+                timeout=20)
+            if r.status_code == 429:
+                last = "HTTP 429"
+                continue
+            r.raise_for_status()
+            data = r.json()
+            return "".join(seg[0] for seg in data[0] if seg and seg[0])
+        except requests.RequestException as e:
+            last = type(e).__name__
+    raise RuntimeError(f"google translate failed after retries: {last}")
+
+
+def google_translate_long(text, target, max_chunk=4500):
+    """Chunked fast Google translation for long documents (tg 30797389)."""
+    text = text.strip()
+    if len(text) <= max_chunk:
+        return google_translate(text, target)
+    chunks, cur = [], ""
+    for para in text.split("\n"):
+        if cur and len(cur) + len(para) + 1 > max_chunk:
+            chunks.append(cur)
+            cur = para
+        else:
+            cur = (cur + "\n" + para) if cur else para
+    if cur:
+        chunks.append(cur)
+    out = []
+    for c in chunks:
+        while len(c) > max_chunk:  # a single huge paragraph: hard-split it
+            out.append(google_translate(c[:max_chunk], target))
+            c = c[max_chunk:]
+        if c.strip():
+            out.append(google_translate(c, target))
+    return "\n".join(out)
 
 
 def ai_translate(text, mode, cfg):
