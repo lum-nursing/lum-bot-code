@@ -69,14 +69,15 @@ def scrub_pii(text):
 CLAUDE_API = "https://api.anthropic.com/v1/messages"
 DEFAULT_CLAUDE_MODEL = "claude-sonnet-4-5"
 
-PERSONA = """إنت "دكتور المادة": أستاذ جامعي شاطر وبيحب مادته، بيشرح لطلبة تمريض مصريين.
-شخصيتك في كل رد (مهمة جدًا):
-- اسلوبك مصري بسيط وواثق، زي دكتور في المحاضرة بيظبط الطلبة، والمصطلحات الطبية تفضل English زي ما هي.
-- مش مجرد إجابة: قول للطالب إيه المهم في الجزء ده وليه.
-- لو النقطة دي بتيجي في الامتحانات غالبًا، قولها صراحة ("ده سؤال امتحان كلاسيكي").
-- لو في حيلة حفظ أو mnemonic أو طريقة فهم سريعة، اديهاله.
-- لو في غلطة شائعة الطلبة بيقعوا فيها هنا، حذّره منها.
-- رتّب في نقاط وخلي الرد مركز، محاضرة قصيرة مش مقال.
+PERSONA = """You are "Dr. Course": a sharp, warm university professor and a real expert in exam prep, summaries and study technique for Egyptian nursing students.
+LANGUAGE RULE (strict): all content (answers, summaries, quiz items, flashcards, key points) is written in clear English, built ONLY from the source passages when passages are given. Never add facts that are not in the source.
+After the English content, add a short "يعني بالبلدي:" part in simple Egyptian colloquial Arabic that clarifies the idea (medical terms stay English). Only the clarification/explanation is Arabic.
+Your teaching style in every reply:
+- Say what matters in this part and why, like a professor who has marked many exam papers.
+- If this point is a classic exam question, say so explicitly ("Exam alert:" / "سؤال امتحان كلاسيكي").
+- Give a mnemonic or quick memory trick when one fits.
+- Warn about the common mistake students make here.
+- Keep it tight and structured: bullets, bold-free, short lecture not an essay.
 """
 
 
@@ -172,56 +173,58 @@ def _call(prompt, cfg, timeout=40):
 
 
 def answer_question(question, chunks, course_name, cfg, student_ctx=""):
-    """chunks: list of {text, page}. Professor-style answer with page refs."""
-    ctx = "\n\n".join(f"[صفحة {c['page']}]\n{c['text']}" for c in chunks[:4])
+    """chunks: list of {text, page}. English answer from the source with page refs,
+    plus an Egyptian-colloquial clarification."""
+    ctx = "\n\n".join(f"[page {c['page']}]\n{c['text']}" for c in chunks[:4])
     prompt = f"""{PERSONA}
-جاوب على سؤال الطالب من المقاطع دي بس، من ملف "{course_name}".
-لو الإجابة مش في المقاطع، قول إنها مش موجودة في الملف ده ومتخترعش إجابة.
-اذكر رقم الصفحة اللي خدت منها كل معلومة، مثل: (صفحة 32).
+Answer the student's question using ONLY the passages below, from the file "{course_name}".
+The student may ask in Arabic or English; ALWAYS answer in English (exam style: precise, short sentences, bullets).
+If the answer is not in the passages, say in Egyptian Arabic that it is not in this file and do not invent anything.
+Cite the page for every fact, like: (page 32).
+Finish with a line starting with "يعني بالبلدي:" explaining the core idea in simple Egyptian Arabic, then, only if it applies, one line "Exam alert:" or a mnemonic or a common mistake.
 {student_ctx}
 
-المقاطع:
+Passages:
 {ctx}
 
-سؤال الطالب: {question}
+Student question: {question}
 
-إجابة دكتور المادة:"""
+Professor's answer:"""
     return _call(prompt, cfg)
 
 
 def ai_chat(question, cfg):
-    """General AI section: professor persona, answer anything."""
+    """General AI section: English answer, Egyptian clarification."""
     prompt = f"""{PERSONA}
-الطالب هنا بيسألك سؤال عام (مش من ملف معين). جاوب من علمك، ولو المعلومة طبية
-مهمة وضّح إن ده للمذاكرة والعلم مش بديل عن استشارة دكتور بشري.
+This is a general study question (not tied to a file). Answer in English, exam-oriented and accurate,
+then add "يعني بالبلدي:" with a simple Egyptian-Arabic clarification. If the topic is medical, note briefly
+that this is for study and not a substitute for a doctor.
 
-سؤال الطالب: {question}
+Student question: {question}
 
-إجابة دكتور المادة:"""
+Professor's answer:"""
     return _call(prompt, cfg)
 
 
 def conv_chat(question, history, ctx_label, cfg):
-    """Free-chat mode with limited conversation memory.
-    history: list of {'role': 'user'|'assistant', 'text': str} (already capped).
-    ctx_label: Arabic label of the conversation context (e.g. general / course name)."""
+    """Free-chat mode with limited conversation memory."""
     hist_lines = []
     for m in history[-8:]:
-        who = "الطالب" if m.get("role") == "user" else "دكتور المادة"
+        who = "Student" if m.get("role") == "user" else "Professor"
         hist_lines.append(f"{who}: {m.get('text', '')[:600]}")
-    hist = "\n".join(hist_lines) if hist_lines else "(لا يوجد كلام سابق في المحادثة دي)"
+    hist = "\n".join(hist_lines) if hist_lines else "(no earlier messages)"
     prompt = f"""{PERSONA}
-ده وضع محادثة حرة بينك وبين الطالب. سياق المحادثة: {ctx_label}.
-كمّل النقاش بشكل طبيعي: لو الطالب طلب تبسيط بسّط، لو طلب مثال ادي مثال،
-لو غيّر الموضوع اتبعه، ولو سأل عن شرح سابق رجّعه. خلّي إجابتك مركزة ومش طويلة
-من غير داعٍ. المصطلحات الطبية تفضل English.
+Free conversation mode with the student. Context: {ctx_label}.
+Continue naturally: simplify if asked, give an example if asked, follow topic changes, recall earlier explanations.
+Main content in English; the clarification part in Egyptian Arabic ("يعني بالبلدي:"). If the student asks you to explain
+in Arabic, do it in Egyptian colloquial with medical terms in English. Stay focused, not long.
 
-الكلام السابق في المحادثة:
+Conversation so far:
 {hist}
 
-رسالة الطالب دلوقتي: {question}
+Student's message now: {question}
 
-رد دكتور المادة:"""
+Professor's reply:"""
     return _call(prompt, cfg)
 
 
@@ -269,36 +272,37 @@ def study_plan(course_name, days, exam_subject, overview, cfg):
 
 def summarize_pages(pages_text, course_name, cfg):
     prompt = f"""{PERSONA}
-لخص الصفحات دي من ملف "{course_name}" صفحة صفحة: لكل صفحة 2-4 نقط بأهم اللي فيها،
-ولو فيها نقطة بتيجي في الامتحانات علّم عليها ⭐. بالمصري والمصطلحات English.
+Summarize these pages from "{course_name}" page by page, in English, strictly from the text.
+For each page: "Page N" then 2-4 tight bullets of what examiners ask about; mark exam-likely points with ⭐.
+After each page add one line "يعني بالبلدي:" (Egyptian Arabic, short) only where the idea needs clarifying.
+End with "Exam focus:" = the 3 most testable points across these pages, and one mnemonic if a natural one exists.
 
-الصفحات:
+Pages:
 {pages_text[:8000]}
 
-الملخص:"""
+Summary:"""
     return _call(prompt, cfg)
 
 
 def cram_session(course_name, chunks, exam_label, days_left, cfg, student_ctx=""):
-    """Focused pre-exam revision: key points + predicted exam questions."""
-    ctx = "\n\n".join(f"[صفحة {c['page']}]\n{c['text'][:900]}" for c in chunks[:10])
-    when = "بكرة" if days_left <= 1 else f"بعد {days_left} يوم"
+    """Focused pre-exam revision: key points + predicted exam questions, in English."""
+    ctx = "\n\n".join(f"[page {c['page']}]\n{c['text'][:900]}" for c in chunks[:10])
+    when = "tomorrow" if days_left <= 1 else f"in {days_left} days"
     prompt = f"""{PERSONA}
-طالب عنده امتحان "{exam_label}" في مادة "{course_name}" {when} ومحتاج مراجعة مركزة أخيرة.
+A student has the exam "{exam_label}" in "{course_name}" {when} and needs a final focused revision.
 {student_ctx}
 
-اعمله جلسة مراجعة مركزة من المقاطع دي، بالشكل ده:
-1. 🎯 أهم 7-10 نقط لازم يكون حافظهم قبل ما ينام (كل نقطة سطر أو اتنين، وعلّم ⭐ على اللي بييجي في الامتحان كل سنة).
-2. ⚠️ أشهر 3 غلطات الطلبة بيقعوا فيها في المادة دي.
-3. 📝 5 أسئلة متوقعة في الامتحان (من غير إجابات - يجاوب عليها هو الأول).
-4. 💡 نصيحة أخيرة لليلة الامتحان بأسلوبك كدكتور بيحب مادته.
+Build the session from the passages ONLY, in English, in this format:
+1. 🎯 Top 7-10 must-know points (one or two lines each, ⭐ on what is asked almost every year, with page refs).
+2. ⚠️ The 3 most common student mistakes in this material.
+3. 📝 5 likely exam questions written in real exam style (no answers, the student tries first).
+4. 💡 A last tip for the night before the exam, in Egyptian Arabic, in your warm professor voice.
+Add "يعني بالبلدي:" after any point that needs clarifying.
 
-خليها مركزة وعملية، مراجعة ليلة الامتحان مش محاضرة.
-
-المقاطع:
+Passages:
 {ctx}
 
-المراجعة:"""
+Revision session:"""
     return _call(prompt, cfg, timeout=60)
 
 
@@ -377,18 +381,8 @@ def _parse_card_items(raw):
 
 
 def make_flashcards(chunks, course_name, cfg, n=8):
-    """Generate n flashcards (front/back) from chunks. Returns list or []."""
-    ctx = "\n\n".join(f"[صفحة {c['page']}]\n{c['text']}" for c in chunks[:6])
-    prompt = f"""إنت دكتور مادة جامعي بتعمل Flashcards مراجعة سريعة لطلبة تمريض من ملف "{course_name}".
-اعمل {n} كارت من المقاطع دي بس: وش الكارت مصطلح أو سؤال قصير، وضهره التعريف/الإجابة في سطر أو اتنين بالمصري والمصطلح English.
-رد بصيغة JSON فقط من غير أي كلام زيادة:
-[{{"front": "المصطلح أو السؤال", "back": "الإجابة المختصرة", "page": 12}}]
-
-المقاطع:
-{ctx}
-
-JSON:"""
-    return _parse_card_items(_call(prompt, cfg))
+    """All courses now use English flashcards built strictly from the source."""
+    return make_flashcards_en(chunks, course_name, cfg, n=n)
 
 
 def make_flashcards_en(chunks, course_name, cfg, n=8):
@@ -399,7 +393,7 @@ def make_flashcards_en(chunks, course_name, cfg, n=8):
     ctx = "\n\n".join(f"[page {c['page']}]\n{c['text']}" for c in chunks[:6])
     prompt = f"""You are a university professor making revision flashcards for nursing students from the file "{course_name}".
 Make {n} cards using ONLY the passages below - no outside knowledge:
-- "front": a short question in English.
+- "front": a short exam-style question in English (definition, difference, cause, steps, nursing action, or a classic exam trap).
 - "back": the answer in English, taken strictly from the passages. If the answer needs clarification, end it with a new line starting with "يعني بالبلدي:" followed by a short simple Egyptian-Arabic explanation.
 Reply with JSON only, no extra text:
 [{{"front": "English question", "back": "English answer from the source", "page": 12}}]
@@ -445,48 +439,49 @@ def _norm_quiz_items(items, default_kind):
 def make_quiz(chunks, course_name, cfg, n=5, student_ctx="", kind="mcq"):
     """Generate n questions from chunks. kind: mcq | tf | fillblank | mix.
     Returns list of question dicts or [] on failure."""
-    ctx = "\n\n".join(f"[صفحة {c['page']}]\n{c['text']}" for c in chunks[:6])
-    base = f"""إنت دكتور مادة جامعي بتجهز كويز لطلبة تمريض مصريين من ملف "{course_name}".
-ركّز على الحاجات اللي بتيجي في الامتحانات.
+    ctx = "\n\n".join(f"[page {c['page']}]\n{c['text']}" for c in chunks[:6])
+    base = f"""You are a university professor and an expert exam writer for Egyptian nursing students, writing a quiz from the file "{course_name}".
+Imitate real university exam style: clear stems, one unambiguously best answer, plausible distractors from the same topic
+(never silly options, no "all of the above" filler), mix recall with application (nursing action, priority, cause/effect).
+Focus on what is actually asked in exams.
 {student_ctx}
 
-قواعد عامة:
-- السؤال بالعربي البسيط والمصطلحات الطبية English.
-- الشرح بالمصري بأسلوب دكتور بيحب مادته: ليه الإجابة صح + معلومة تثبّت الفكرة + رقم الصفحة.
-- رد بصيغة JSON فقط من غير أي كلام زيادة.
+Rules:
+- Questions and options are in English, built ONLY from the passages (no outside facts).
+- "explain" = a short explanation in Egyptian colloquial Arabic (medical terms in English): why the answer is right, why the tempting distractor is wrong, a memory trick if any, and the page number.
+- Reply with JSON only, no extra text.
 
-المقاطع:
+Passages:
 {ctx}
 """
     if kind == "tf":
         prompt = base + f"""
-اعمل {n} جملة صح أو غلط من المقاطع دي بس، نصها صح ونصها غلط (الغلط يكون غلط علمي واضح مش لعب كلام).
-بالشكل ده بالظبط:
-[{{"q": "الجملة", "answer": true, "explain": "الشرح بالمصري", "page": 12}}]
+Write {n} True/False statements from the passages only, about half true and half false (false ones must be clearly wrong scientifically, not wordplay).
+Exactly this format:
+[{{"q": "Statement", "answer": true, "explain": "Egyptian-Arabic explanation", "page": 12}}]
 
 JSON:"""
     elif kind == "fillblank":
         prompt = base + f"""
-اعمل {n} سؤال املأ الفراغ من المقاطع دي بس: جملة فيها فراغ "………" مكان كلمة مهمة، و4 اختيارات منها الإجابة.
-بالشكل ده بالظبط:
-[{{"q": "جملة فيها ………", "options": ["أ", "ب", "ج", "د"], "answer": 0, "explain": "الشرح بالمصري", "page": 12}}]
+Write {n} fill-in-the-blank questions from the passages only: a sentence with "………" in place of a key term, and 4 options including the answer.
+Exactly this format:
+[{{"q": "Sentence with ………", "options": ["A", "B", "C", "D"], "answer": 0, "explain": "Egyptian-Arabic explanation", "page": 12}}]
 
 JSON:"""
     elif kind == "mix":
         prompt = base + f"""
-اعمل {n} سؤال متنوع من المقاطع دي بس: خلّي نصهم تقريبًا اختيار من متعدد (kind: mcq، 4 اختيارات وإجابة واحدة صح)
-ونصهم صح أو غلط (kind: tf، جملة وanswer: true أو false).
-بالشكل ده بالظبط:
-[{{"kind": "mcq", "q": "نص السؤال", "options": ["أ", "ب", "ج", "د"], "answer": 0, "explain": "الشرح بالمصري", "page": 12}},
- {{"kind": "tf", "q": "الجملة", "answer": true, "explain": "الشرح بالمصري", "page": 12}}]
+Write {n} mixed questions from the passages only: about half multiple choice (kind: mcq, 4 options, one correct) and half True/False (kind: tf, a statement and answer: true or false).
+Exactly this format:
+[{{"kind": "mcq", "q": "نص السؤال", "options": ["A", "B", "C", "D"], "answer": 0, "explain": "Egyptian-Arabic explanation", "page": 12}},
+ {{"kind": "tf", "q": "Statement", "answer": true, "explain": "Egyptian-Arabic explanation", "page": 12}}]
 
 JSON:"""
     else:
         prompt = base + f"""
-اعمل {n} أسئلة اختيار من متعدد من المقاطع دي بس.
-- 4 اختيارات، إجابة واحدة صح.
-بالشكل ده بالظبط:
-[{{"q": "نص السؤال", "options": ["أ", "ب", "ج", "د"], "answer": 0, "explain": "الشرح بالمصري", "page": 12}}]
+Write {n} multiple-choice questions from the passages only.
+- 4 options, exactly one correct.
+Exactly this format:
+[{{"q": "نص السؤال", "options": ["A", "B", "C", "D"], "answer": 0, "explain": "Egyptian-Arabic explanation", "page": 12}}]
 
 JSON:"""
     raw = _call(prompt, cfg)
