@@ -449,7 +449,8 @@ def home_keyboard():
     rows.append([InlineKeyboardButton("⚡ ترجمة Google", callback_data="trg")])
     rows.append([InlineKeyboardButton("🌐 أوضاع الترجمة", callback_data="tr"),
                  InlineKeyboardButton("💬 محادثات AI", callback_data="ai")])
-    rows.append([InlineKeyboardButton("⚙️ إعداداتي", callback_data="settings")])
+    rows.append([InlineKeyboardButton("⚙️ إعداداتي", callback_data="settings"),
+                 InlineKeyboardButton("🔗 ادعُ زمايلك", callback_data="ref")])
     return InlineKeyboardMarkup(rows)
 
 
@@ -698,13 +699,58 @@ WELCOME = ("أهلاً بيك في *LUM Nursing* 🎓\n\n"
            "اختار من القائمة 👇")
 
 
-async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    u = user_rec(update.effective_user.id)
+BOT_HANDLE = CFG.get("bot_username", "lum_nursing_bot")
+
+
+def ref_code_for(uid):
+    """Random short code per student (no Telegram ID in the public link)."""
+    u = user_rec(uid)
+    if not u.get("ref_code"):
+        import secrets
+        while True:
+            code = secrets.token_hex(3)
+            if not any(x.get("ref_code") == code for x in STATE["users"].values()):
+                break
+        u["ref_code"] = code
+    return u["ref_code"]
+
+
+def ref_link(uid):
+    return f"https://t.me/{BOT_HANDLE}?start=r_{ref_code_for(uid)}"
+
+
+def find_referrer(code):
+    for k, x in STATE["users"].items():
+        if x.get("ref_code") == code:
+            return int(k)
+    return None
+
+
+async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE, bot=None):
+    uid = update.effective_user.id
+    is_new = str(uid) not in STATE["users"]
+    u = user_rec(uid)
     u["name"] = update.effective_user.full_name
     u.pop("pending", None)
+    referrer = None
+    arg = (ctx.args[0] if ctx.args else "")
+    if is_new and arg.startswith("r_"):
+        rid = find_referrer(arg[2:])
+        if rid and rid != uid:
+            referrer = rid
+            u["ref_by"] = rid
+            ru = user_rec(rid)
+            ru["ref_count"] = ru.get("ref_count", 0) + 1
     save_state()
     await update.message.reply_text(WELCOME, parse_mode="Markdown",
                                     reply_markup=home_keyboard())
+    if referrer:
+        try:
+            await ctx.bot.send_message(
+                referrer,
+                f"🎉 زميل جديد دخل البوت من لينكك! إجمالي اللي انضموا بلينكك: {user_rec(referrer)['ref_count']} 💙")
+        except Exception as e:
+            log.info("referral notice failed: %s", type(e).__name__)
 
 
 async def cmd_help(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -744,6 +790,8 @@ async def cmd_stats(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     approved = sum(1 for f in LIB["files"] if f["status"] == "approved")
     await update.message.reply_text(
         f"👥 طلاب: {len(STATE['users'])}\n"
+        f"🔗 دخلوا بإحالة: {sum(1 for x in STATE['users'].values() if x.get('ref_by'))} "
+        f"(من {sum(1 for x in STATE['users'].values() if x.get('ref_count'))} طالب)\n"
         f"❓ أسئلة مذاكرة: {s.get('questions', 0)}\n"
         f"📝 كويزات: {s.get('quizzes', 0)}\n"
         f"🤖 أسئلة AI: {s.get('ai', 0)}\n"
@@ -849,6 +897,17 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         u.pop("pending", None)
         save_state()
         await q.edit_message_text("اختار من القائمة 👇", reply_markup=home_keyboard())
+        return
+
+    if data == "ref":
+        n = u.get("ref_count", 0)
+        await q.edit_message_text(
+            "🔗 لينك البوت بتاعك (ابعته لزمايلك الحقيقيين في الدفعة أو الجروب):\n\n"
+            f"{ref_link(uid)}\n\n"
+            f"👥 اللي انضموا بلينكك لحد دلوقتي: {n}\n"
+            "هنبلّغك لما حد جديد يدخل منه. مفيش بيانات بتتجمع غير إن الشخص دخل من لينكك.",
+            reply_markup=InlineKeyboardMarkup([nav_home_row()]),
+            disable_web_page_preview=True)
         return
 
     if data == "settings":
