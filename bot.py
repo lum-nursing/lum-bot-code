@@ -1401,6 +1401,67 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 log.warning("report notify to %s failed: %s", aid, e)
         return
 
+    if data == "lib:mod" or data.startswith("lib:mod:"):
+        if not is_admin(uid):
+            await q.answer("للأدمن بس", show_alert=True)
+            return
+        if data == "lib:mod":
+            await show_lib_mod(q.message, uid, edit=q)
+            return
+        _, _, act, fid_s = data.split(":")
+        entry = next((f for f in LIB["files"] if f["id"] == int(fid_s)), None)
+        if not entry:
+            await q.answer("الملف مش موجود", show_alert=True)
+            return
+        if act == "off":
+            lib_unindex(entry)
+            entry["status"] = "removed"
+            save_lib()
+            await q.answer("⏸ اتوقف نشره")
+            try:
+                await ctx.bot.send_message(
+                    entry["by_id"],
+                    f"📂 ملفك «{entry['name']}» اتوقف نشره من المكتبة بعد مراجعة الإدمن.")
+            except Exception:
+                pass
+        elif act == "del":
+            lib_unindex(entry)
+            try:
+                os.remove(entry["path"])
+            except OSError:
+                pass
+            LIB["files"] = [f for f in LIB["files"] if f["id"] != entry["id"]]
+            save_lib()
+            await q.answer("🗑 اتحذف نهائي")
+        elif act == "clr":
+            entry["reports"] = 0
+            entry["reporters"] = []
+            save_lib()
+            await q.answer("✅ البلاغات اتمسحت والملف فضل معتمد")
+        await show_lib_mod(q.message, uid, edit=q)
+        return
+
+    if data.startswith("lib:chg:"):
+        if not is_admin(uid):
+            await q.answer("للأدمن بس", show_alert=True)
+            return
+        fid = int(data.split(":")[2])
+        entry = next((f for f in LIB["files"] if f["id"] == fid), None)
+        if not entry or entry["status"] != "pending":
+            await q.answer("اتحسم قبل كده", show_alert=True)
+            return
+        entry["changes_requested"] = True
+        save_lib()
+        await q.edit_message_text((q.message.text or "") + "\n\n— 📝 اتطلب تعديل")
+        try:
+            await ctx.bot.send_message(
+                entry["by_id"],
+                f"📝 الإدمن طلب تعديل على ملفك «{entry['name']}» قبل الاعتماد.\n"
+                "راجع الملف (الاسم، جودة الصفحات، المحتوى) وارفع نسخة معدلة من المكتبة 👌")
+        except Exception:
+            pass
+        return
+
     if data.startswith("lib:ok:") or data.startswith("lib:no:"):
         if not is_admin(uid):
             await q.answer("للأدمن بس", show_alert=True)
@@ -1434,6 +1495,54 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 # ---------- library ----------
+
+def lib_unindex(entry):
+    """Remove an approved file's chunks from the study index."""
+    global ENGINE
+    cid = f"lib_{entry['id']}"
+    if any(d.get("course") == cid for d in ENGINE.docs):
+        ENGINE.docs = [d for d in ENGINE.docs if d.get("course") != cid]
+        try:
+            ENGINE.save(INDEX_PATH)
+        except Exception as e:
+            log.warning("unindex save failed: %s", e)
+    entry["indexed"] = False
+
+
+async def show_lib_mod(msg, uid, edit=None):
+    """Admin moderation panel: pending count, flagged and approved files with actions."""
+    pend = [f for f in LIB["files"] if f["status"] == "pending"]
+    approved = [f for f in LIB["files"] if f["status"] == "approved"]
+    flagged = [f for f in approved if f.get("reports")]
+    lines = [f"🛠 *إدارة المكتبة*\n{len(pend)} معلق / {len(approved)} معتمد / {len(flagged)} مبلغ عنه\n"]
+    rows = []
+    if flagged:
+        lines.append("*مبلغ عنها:*")
+        for f in flagged[:8]:
+            lines.append(f"🚩{f['reports']} {md_escape(f['name'])} (👍{f.get('up', 0)}👎{f.get('down', 0)})")
+            rows.append([
+                InlineKeyboardButton("⏸ إيقاف نشر", callback_data=f"lib:mod:off:{f['id']}"),
+                InlineKeyboardButton("🗑 حذف", callback_data=f"lib:mod:del:{f['id']}"),
+                InlineKeyboardButton("✅ تجاهل البلاغات", callback_data=f"lib:mod:clr:{f['id']}")])
+    if approved:
+        lines.append("\n*آخر المعتمدة:*")
+        for f in approved[-5:]:
+            if f in flagged:
+                continue
+            lines.append(f"• {md_escape(f['name'])}")
+            rows.append([
+                InlineKeyboardButton(f"⏸ إيقاف نشر {f['name'][:18]}", callback_data=f"lib:mod:off:{f['id']}"),
+                InlineKeyboardButton("🗑", callback_data=f"lib:mod:del:{f['id']}")])
+    if pend:
+        lines.append("\nالمعلق بيظهر في رسايل المراجعة اللي وصلتك (موافق/ارفض/طلب تعديل).")
+    rows.append([InlineKeyboardButton("⬅️ المكتبة", callback_data="lib")])
+    kb = InlineKeyboardMarkup(rows)
+    text = "\n".join(lines)
+    if edit:
+        await edit.edit_message_text(text, parse_mode="Markdown", reply_markup=kb)
+    else:
+        await msg.reply_text(text, parse_mode="Markdown", reply_markup=kb)
+
 
 async def approve_file(q, entry):
     global ENGINE
@@ -1478,6 +1587,11 @@ async def show_library(msg, uid, edit=None):
             text_lines.append(f"• {md_escape(f['name'])}{mark} ({fmt_size(f['size'])}){votes} - {md_escape(f['by'])}")
             rows.append([InlineKeyboardButton(f"⬇️ {f['name'][:40]}", callback_data=f"lib:get:{f['id']}")])
     rows.append([InlineKeyboardButton("⬆️ ارفع ملف", callback_data="lib:up")])
+    if is_admin(uid):
+        pend = sum(1 for f in LIB["files"] if f["status"] == "pending")
+        flagged = sum(1 for f in approved if f.get("reports"))
+        rows.append([InlineKeyboardButton(
+            f"🛠 إدارة المكتبة ({pend} معلق / {flagged} مبلغ عنه)", callback_data="lib:mod")])
     rows.append([InlineKeyboardButton("⬅️ الرئيسية", callback_data="home")])
     kb = InlineKeyboardMarkup(rows)
     text = "\n".join(text_lines)
@@ -1517,7 +1631,8 @@ async def handle_library_upload(update: Update, ctx, uid, doc):
         "وصل ✅ الملف هيتعرض على الإدمن، وأول ما يتقبل هتلاقيه في المكتبة وهجيلك أقولك.")
     kb = InlineKeyboardMarkup([[
         InlineKeyboardButton("✅ موافق", callback_data=f"lib:ok:{fid}"),
-        InlineKeyboardButton("❌ ارفض", callback_data=f"lib:no:{fid}")]])
+        InlineKeyboardButton("❌ ارفض", callback_data=f"lib:no:{fid}"),
+        InlineKeyboardButton("📝 طلب تعديل", callback_data=f"lib:chg:{fid}")]])
     for admin_id in STATE.get("admins", []):
         try:
             await ctx.bot.send_message(

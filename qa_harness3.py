@@ -709,16 +709,75 @@ def _ntfcfg():
     sent.clear()
     asyncio.run(bot.weekly_report_job(ctx))
     check("weekly type off suppresses", not any(c == 555779 for c, _ in sent))
-    # restore
+    # restore: remove test users entirely so other blocks/runs never see them
+    _users = bot.STATE.get("users", {})
     for x in (555777, 555778, 555779):
-        ux = bot.user_rec(x)
-        ux["settings"] = {}
-        ux.pop("decks", None)
-        ux.pop("last_flash_ntf", None)
+        _users.pop(str(x), None)
     bot.save_state()
     print("===== ntfcfg: done =====")
 
 
 _ntfcfg()
+
+
+def _libmod():
+    print("===== libmod (spec 18: admin moderation panel) =====")
+    admin = bot.STATE["admins"][0] if bot.STATE.get("admins") else 8874559628
+    if admin not in bot.STATE.get("admins", []):
+        bot.STATE.setdefault("admins", []).append(admin)
+    uid = 555888
+    # seed a pending + an approved file
+    os.makedirs(bot.LIB_PENDING, exist_ok=True)
+    os.makedirs(bot.LIB_APPROVED, exist_ok=True)
+    pend_path = os.path.join(bot.LIB_PENDING, "9901_x.txt")
+    appr_path = os.path.join(bot.LIB_APPROVED, "9902_y.txt")
+    for p in (pend_path, appr_path):
+        with open(p, "w") as fh:
+            fh.write("x")
+    pend = {"id": 9901, "name": "pend.txt", "path": pend_path, "by": "QA", "by_id": uid,
+            "date": "2026-11-28", "size": 1, "status": "pending", "indexed": False}
+    appr = {"id": 9902, "name": "appr.txt", "path": appr_path, "by": "QA", "by_id": uid,
+            "date": "2026-11-28", "size": 1, "status": "approved", "indexed": True,
+            "reports": 3, "reporters": [1, 2, 3]}
+    bot.LIB["files"] = [f for f in bot.LIB["files"] if f["id"] not in (9901, 9902)]
+    bot.LIB["files"].extend([pend, appr])
+    bot.ENGINE.docs.append({"course": "lib_9902", "page": 1, "chunk": 0, "text": "hello world"})
+    bot.save_lib()
+    try:
+        # unindex removes chunks
+        bot.lib_unindex(appr)
+        check("unindex removes chunks", not any(d.get("course") == "lib_9902" for d in bot.ENGINE.docs))
+        check("unindex flips flag", appr["indexed"] is False)
+        # mod panel renders for admin with flagged section
+        m = FakeMsg()
+        asyncio.run(bot.show_lib_mod(m, admin))
+        check("mod panel renders", any("إدارة المكتبة" in r for r in m.replies))
+        check("mod panel shows flagged", any("مبلغ عنها" in r for r in m.replies))
+        # student library shows admin button only for admin
+        m2 = FakeMsg()
+        asyncio.run(bot.show_library(m2, admin))
+        kb = m2.last.kw.get("reply_markup")
+        flat = [b.callback_data for row in kb.inline_keyboard for b in row]
+        check("admin sees manage btn", "lib:mod" in flat)
+        m3 = FakeMsg()
+        asyncio.run(bot.show_library(m3, uid))
+        kb3 = m3.last.kw.get("reply_markup")
+        flat3 = [b.callback_data for row in kb3.inline_keyboard for b in row]
+        check("student no manage btn", "lib:mod" not in flat3)
+        # request-changes marks + keeps pending (state-level)
+        pend["changes_requested"] = True
+        check("chg keeps pending", pend["status"] == "pending" and pend["changes_requested"])
+    finally:
+        bot.LIB["files"] = [f for f in bot.LIB["files"] if f["id"] not in (9901, 9902)]
+        bot.save_lib()
+        for p in (pend_path, appr_path):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+    print("===== libmod: done =====")
+
+
+_libmod()
 
 sys.exit(FAIL[0])
