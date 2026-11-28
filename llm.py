@@ -159,6 +159,20 @@ def explain_simpler(question, answer, cfg):
     return _call(prompt, cfg)
 
 
+def clarify_point(question, answer, point, cfg):
+    prompt = f"""{PERSONA}
+طالب سأل: {question}
+وخد الإجابة دي:
+{answer[:2000]}
+
+دلوقتي واقف عند نقطة معينة مش فاهمها: "{point}"
+وضّحله النقطة دي بس، بتركيز، بمثال بسيط لو ينفع، ومن غير ما تعيد الإجابة كلها.
+المصطلحات الطبية تفضل English. خليها قصيرة.
+
+التوضيح:"""
+    return _call(prompt, cfg)
+
+
 def study_plan(course_name, days, exam_subject, overview, cfg):
     exam_line = f"الامتحان: {exam_subject} بعد {days} يوم." if exam_subject else f"الخطة على {days} يوم."
     prompt = f"""{PERSONA}

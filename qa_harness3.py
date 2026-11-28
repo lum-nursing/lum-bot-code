@@ -36,6 +36,9 @@ class FakeMsg:
         self.last = m
         return m
 
+    async def delete(self):
+        return None
+
 
 class FakeQuery:
     def __init__(self, data, uid):
@@ -278,5 +281,92 @@ def _librate():
     print("===== librate: done =====")
 
 _librate()
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import types as _t
+
+
+def _extrabtns():
+    """QA for the extra post-answer buttons (spec: clarify/summary/source/tts/next)."""
+    chk = check
+    kb = bot.qa_actions_keyboard("lib_1")
+    labels = [b.text for row in kb.inline_keyboard for b in row]
+    for want in ("📄 ملخص الموضوع", "🔍 وضّح نقطة", "📖 افتح المصدر", "🔊 اسمع الإجابة", "📚 اسأل سؤالًا آخر"):
+        chk(f"keyboard has {want}", want in labels, str(labels))
+
+    uid = 777001
+    u = bot.user_rec(uid)
+    u["course"] = "c1"
+    if not any(d.get("id") == "c1" for d in bot.CFG.get("courses", [])):
+        bot.CFG.setdefault("courses", []).append({"id": "c1", "name": "اختبار"})
+    u["last_qa"] = {"q": "q1", "a": "answer body *bold*",
+                    "src": [{"page": 5, "excerpt": "نص المصدر هنا"},
+                            {"page": 9, "excerpt": "جزء تاني"}]}
+    bot.save_state()
+
+    class Q(FakeQuery):
+        pass
+
+    async def go():
+        # src:open shows pages and excerpts
+        q = Q("src:open", uid)
+        upd = _t.SimpleNamespace(callback_query=q, effective_user=_t.SimpleNamespace(id=uid, full_name="x"))
+        await bot.on_button(upd, _t.SimpleNamespace())
+        joined = "\n".join(q.message.replies)
+        chk("src:open shows page", "صفحة 5" in joined, joined[:120])
+        chk("src:open shows excerpt", "نص المصدر هنا" in joined, joined[:120])
+
+        # clarify sets pending
+        q = Q("clarify", uid)
+        upd = _t.SimpleNamespace(callback_query=q, effective_user=_t.SimpleNamespace(id=uid, full_name="x"))
+        await bot.on_button(upd, _t.SimpleNamespace())
+        chk("clarify sets pending", (bot.user_rec(uid).get("pending") or {}).get("kind") == "clarify")
+
+        # clarify flow answers and clears pending (mock llm)
+        orig = getattr(bot.llm, "clarify_point", None)
+        orig_avail = bot.llm.available
+        bot.llm.clarify_point = lambda *a, **k: "التوضيح هنا"
+        bot.llm.available = lambda cfg: True
+        try:
+            m = FakeMsg()
+            await bot.answer_flow(m, uid, "مش فاهم نقطة الـ preload")
+            chk("clarify answered", any("التوضيح هنا" in r for r in m.replies), str(m.replies)[:150])
+            chk("clarify pending cleared", bot.user_rec(uid).get("pending") is None)
+        finally:
+            if orig is not None:
+                bot.llm.clarify_point = orig
+            bot.llm.available = orig_avail
+
+        # tts with gtts unavailable -> friendly message, no crash
+        orig_g = bot.GTTS_OK
+        bot.GTTS_OK = False
+        try:
+            q = Q("tts:ans", uid)
+            upd = _t.SimpleNamespace(callback_query=q, effective_user=_t.SimpleNamespace(id=uid, full_name="x"))
+            await bot.on_button(upd, _t.SimpleNamespace())
+            chk("tts fallback message", any("الصوت" in r for r in q.message.replies), str(q.message.replies)[:120])
+        finally:
+            bot.GTTS_OK = orig_g
+
+        # askanother prompts
+        q = Q("askanother", uid)
+        upd = _t.SimpleNamespace(callback_query=q, effective_user=_t.SimpleNamespace(id=uid, full_name="x"))
+        await bot.on_button(upd, _t.SimpleNamespace())
+        chk("askanother prompts", any("اسأل" in r for r in q.message.replies), str(q.message.replies)[:120])
+
+        # src:open with no src -> alert, no crash
+        u2 = bot.user_rec(777002)
+        u2["last_qa"] = {"q": "x", "a": "y"}
+        bot.save_state()
+        q = Q("src:open", 777002)
+        upd = _t.SimpleNamespace(callback_query=q, effective_user=_t.SimpleNamespace(id=777002, full_name="x"))
+        await bot.on_button(upd, _t.SimpleNamespace())
+        chk("src:open empty alerts", bool(q.answers), str(q.answers))
+
+    asyncio.run(go())
+    print("===== extrabtns: done =====")
+
+
+_extrabtns()
 
 sys.exit(FAIL[0])

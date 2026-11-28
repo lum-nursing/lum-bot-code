@@ -26,6 +26,12 @@ import re
 import time
 from datetime import date, datetime, time as dtime, timedelta
 from zoneinfo import ZoneInfo
+import io
+try:
+    from gtts import gTTS
+    GTTS_OK = True
+except Exception:
+    GTTS_OK = False
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
@@ -410,13 +416,18 @@ def tools_keyboard():
 
 
 def qa_actions_keyboard(cid):
-    """Buttons under every tutor answer (spec 5.6): simpler + test me +
-    flashcards + save."""
+    """Buttons under every tutor answer (spec 5.6): simpler + clarify + test me +
+    flashcards + summary + source + listen + save + next question."""
     rows = [[InlineKeyboardButton("🧒 اشرحها أبسط", callback_data="simpler")]]
     if cid:
         rows.append([InlineKeyboardButton("📝 اختبرني", callback_data=f"m:quiz:{cid}"),
                      InlineKeyboardButton("🃏 فلاش كاردز", callback_data=f"fc:c:{cid}")])
-        rows.append([InlineKeyboardButton("📌 احفظها", callback_data="saveqa")])
+        rows.append([InlineKeyboardButton("📄 ملخص الموضوع", callback_data="tsummary"),
+                     InlineKeyboardButton("🔍 وضّح نقطة", callback_data="clarify")])
+        rows.append([InlineKeyboardButton("📖 افتح المصدر", callback_data="src:open"),
+                     InlineKeyboardButton("🔊 اسمع الإجابة", callback_data="tts:ans")])
+        rows.append([InlineKeyboardButton("📌 احفظها", callback_data="saveqa"),
+                     InlineKeyboardButton("📚 اسأل سؤالًا آخر", callback_data="askanother")])
     return InlineKeyboardMarkup(rows)
 
 
@@ -766,6 +777,79 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             await send_long(q.message,
                             f"❓ {md_escape(s['q'][:200])}\n\n{md_escape(s['a'][:1200])}",
                             parse_mode="Markdown")
+        return
+
+    if data == "src:open":
+        qa = u.get("last_qa") or {}
+        src = qa.get("src") or []
+        if not src:
+            await q.answer("المصدر مش متاح للإجابة دي", show_alert=True)
+            return
+        course_name = (course_by_id(u.get("course")) or {}).get("name", "الملف")
+        parts = [f"📖 المصدر - {course_name}:"]
+        for s in src:
+            exc = s["excerpt"].strip()
+            parts.append(f"\n— صفحة {s['page']}:\n{exc}")
+        parts.append("\n_ده النص اللي اتبنت عليه الإجابة من الملف._")
+        await q.message.reply_text("\n".join(parts))
+        return
+
+    if data == "tts:ans":
+        qa = u.get("last_qa") or {}
+        if not qa.get("a"):
+            await q.answer("مفيش إجابة تتقري دلوقتي", show_alert=True)
+            return
+        if not GTTS_OK:
+            await q.message.reply_text("ميزة الصوت مش متاحة على السيرفر دلوقتي 😕")
+            return
+        await q.answer("بجهز الصوت… 🔊")
+        try:
+            plain = re.sub(r"[*_`#>]", "", qa["a"])[:1500]
+            buf = io.BytesIO()
+            await asyncio.to_thread(lambda: gTTS(text=plain, lang="ar").write_to_fp(buf))
+            buf.seek(0)
+            await q.message.reply_voice(voice=buf, caption="🔊 الإجابة صوتيًا")
+        except Exception as e:
+            log.warning("tts failed: %s", e)
+            await q.message.reply_text("حصلت مشكلة في الصوت 😕 جرّب تاني.")
+        return
+
+    if data == "tsummary":
+        qa = u.get("last_qa") or {}
+        if not llm.available(CFG):
+            await need_gemini(q.message)
+            return
+        if not qa.get("src"):
+            await q.answer("مفيش موضوع يتلخص دلوقتي", show_alert=True)
+            return
+        if not llm_quota_ok(uid):
+            await q.answer("وصلت للحد اليومي 🙏", show_alert=True)
+            return
+        await q.edit_message_text("بعملك ملخص للموضوع… 📄")
+        try:
+            joined = "\n\n".join(s["excerpt"] for s in qa["src"])
+            course_name = (course_by_id(u.get("course")) or {}).get("name", "")
+            ans = llm.summarize_pages(joined, course_name, CFG)
+            llm_quota_bump(uid)
+            save_state()
+            await q.message.reply_text("📄 ملخص الموضوع:\n\n" + ans)
+        except Exception as e:
+            log.warning("tsummary failed: %s", e)
+            await q.message.reply_text("حصلت مشكلة 😕 جرّب تاني.")
+        return
+
+    if data == "clarify":
+        if not (u.get("last_qa") or {}).get("a"):
+            await q.answer("اسأل الأول وبعدين دوس وضّح نقطة", show_alert=True)
+            return
+        u["pending"] = {"kind": "clarify"}
+        save_state()
+        await q.message.reply_text("أنهي نقطة بالظبط مش واضحة؟ اكتبها وأنا أوضحهالك 🔍")
+        return
+
+    if data == "askanother":
+        await q.answer()
+        await q.message.reply_text("اتفضل، اسأل اللي بعده على طول 👇")
         return
 
     if data == "simpler":
@@ -1907,6 +1991,40 @@ async def answer_flow(msg, uid, text):
     u = user_rec(uid)
     pend = u.get("pending") or {}
 
+    if pend.get("kind") == "clarify":
+        qa = u.get("last_qa") or {}
+        if not qa.get("a"):
+            u["pending"] = None
+            save_state()
+            await msg.reply_text("الإجابة الأصلية مش موجودة عندي 😕 اسأل السؤال من الأول.")
+            return
+        if not llm.available(CFG):
+            u["pending"] = None
+            save_state()
+            await need_gemini(msg)
+            return
+        if not llm_quota_ok(uid):
+            u["pending"] = None
+            save_state()
+            await msg.reply_text(
+                f"وصلت للحد اليومي ({DAILY_LLM_LIMIT} سؤال) عشان الخدمة المجانية تفضل شغالة للكل 🙏 بكرة يوم جديد!")
+            return
+        thinking = await msg.reply_text("بوضّحهالك… 🔍")
+        try:
+            ans = llm.clarify_point(qa["q"], qa["a"], text, CFG)
+            llm_quota_bump(uid)
+            u["pending"] = None
+            save_state()
+            await thinking.delete()
+            await send_long(msg, "🔍 " + ans)
+        except Exception as e:
+            log.warning("clarify failed: %s", e)
+            u["pending"] = None
+            save_state()
+            await thinking.delete()
+            await msg.reply_text("حصلت مشكلة 😕 جرّب تاني.")
+        return
+
     if pend.get("kind") == "ai":
         if not llm_quota_ok(uid):
             await msg.reply_text(
@@ -1956,7 +2074,9 @@ async def answer_flow(msg, uid, text):
             ans = llm.answer_question(text, hits, course["name"], CFG,
                                       student_ctx=student_ctx(u, cid, course["name"]))
             llm_quota_bump(uid)
-            u["last_qa"] = {"q": text, "a": ans[:2000]}
+            u["last_qa"] = {"q": text, "a": ans[:2000],
+                            "src": [{"page": h["page"], "excerpt": h["text"][:450]}
+                                    for h in hits[:3]]}
             save_state()
             await thinking.delete()
             await send_long(msg, ans, reply_markup=qa_actions_keyboard(cid))
@@ -1966,7 +2086,9 @@ async def answer_flow(msg, uid, text):
 
     await thinking.delete()
     formatted = format_passage_answer(hits, course)
-    u["last_qa"] = {"q": text, "a": " ".join(h["text"][:600] for h in hits[:2])}
+    u["last_qa"] = {"q": text, "a": " ".join(h["text"][:600] for h in hits[:2]),
+                    "src": [{"page": h["page"], "excerpt": h["text"][:450]}
+                            for h in hits[:3]]}
     save_state()
     await send_long(msg, formatted, parse_mode="Markdown",
                     reply_markup=qa_actions_keyboard(cid))
