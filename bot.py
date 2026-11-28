@@ -339,7 +339,48 @@ def home_keyboard():
                  InlineKeyboardButton("🃏 فلاش كاردز", callback_data="flash")])
     rows.append([InlineKeyboardButton("🌐 ترجمة", callback_data="tr"),
                  InlineKeyboardButton("🤖 ذكاء اصطناعي", callback_data="ai")])
+    rows.append([InlineKeyboardButton("⚙️ إعداداتي", callback_data="settings")])
     return InlineKeyboardMarkup(rows)
+
+
+EXP_LEVELS = ["مختصر", "متوسط", "تفصيلي", "من الصفر"]
+LANG_MODES = {"ar": "عربي (مصري)", "en": "English", "mix": "عربي + English terms"}
+
+
+def get_settings(u):
+    return u.setdefault("settings", {})
+
+
+def settings_keyboard(u):
+    s = get_settings(u)
+    exp = s.get("exp", "متوسط")
+    lang = s.get("lang", "ar")
+    qn = s.get("qn", 5)
+    ntf = s.get("ntf", True)
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(f"📏 مستوى الشرح: {exp}", callback_data="set:exp")],
+        [InlineKeyboardButton(f"🌐 اللغة: {LANG_MODES.get(lang, lang)}", callback_data="set:lang")],
+        [InlineKeyboardButton(f"📝 عدد أسئلة الكويز: {qn}", callback_data="set:qn")],
+        [InlineKeyboardButton("⏰ تنبيهات الامتحانات: " + ("شغالة ✅" if ntf else "مقفولة 🔕"),
+                              callback_data="set:ntf")],
+        [InlineKeyboardButton("⬅️ الرئيسية", callback_data="home")]])
+
+
+def cycle_settings(u, key):
+    s = get_settings(u)
+    if key == "exp":
+        cur = s.get("exp", "متوسط")
+        s["exp"] = EXP_LEVELS[(EXP_LEVELS.index(cur) + 1) % len(EXP_LEVELS)] \
+            if cur in EXP_LEVELS else "متوسط"
+    elif key == "lang":
+        order = ["ar", "mix", "en"]
+        cur = s.get("lang", "ar")
+        s["lang"] = order[(order.index(cur) + 1) % len(order)] if cur in order else "ar"
+    elif key == "qn":
+        s["qn"] = 10 if s.get("qn", 5) == 5 else 5
+    elif key == "ntf":
+        s["ntf"] = not s.get("ntf", True)
+    save_state()
 
 
 def mode_keyboard(cid):
@@ -522,6 +563,17 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         u.pop("pending", None)
         save_state()
         await q.edit_message_text("اختار من القائمة 👇", reply_markup=home_keyboard())
+        return
+
+    if data == "settings":
+        await q.edit_message_text("⚙️ إعداداتك (دوس على أي سطر يتغيّر):",
+                                  reply_markup=settings_keyboard(u))
+        return
+
+    if data.startswith("set:"):
+        cycle_settings(u, data.split(":", 1)[1])
+        await q.edit_message_text("⚙️ اتحفظت ✅ إعداداتك:",
+                                  reply_markup=settings_keyboard(u))
         return
 
     if data == "exams":
@@ -1494,6 +1546,8 @@ async def exam_reminder_job(ctx):
     today = date.today()
     changed = False
     for uid_str, u in list(STATE.get("users", {}).items()):
+        if not get_settings(u).get("ntf", True):
+            continue
         for ex in u.get("exams", []):
             try:
                 d = datetime.strptime(ex["date"], "%Y-%m-%d").date()
@@ -1524,11 +1578,24 @@ def profile_for(u, cid):
 
 
 def student_ctx(u, cid, course_name):
-    """Arabic profile block injected into AI prompts so they adapt to the student."""
+    """Arabic profile+settings block injected into AI prompts."""
+    s = get_settings(u)
+    lines = ["", "ملف الطالب ده عندك (اتعامل معاه بشكل شخصي مش عام):"]
+    exp = s.get("exp", "متوسط")
+    lang = s.get("lang", "ar")
+    if exp == "مختصر":
+        lines.append("- بيفضل الإجابة المختصرة المباشرة: قلّل الحشو والتفاصيل الجانبية.")
+    elif exp == "تفصيلي":
+        lines.append("- بيفضل الشرح التفصيلي: وسّع وغطّ الزوايا المهمة.")
+    elif exp == "من الصفر":
+        lines.append("- اعتبره أول مرة يذاكر الموضوع: اشرح من الأساسيات وبأمثلة يومية.")
+    if lang == "en":
+        lines.append("- Answer in English, keeping the scientific terms as-is.")
+    elif lang == "mix":
+        lines.append("- جاوب بالعربي المصري واكتب المصطلحات العلمية English زي ما هي.")
     p = (u.get("profile") or {}).get(cid)
     if not p or (p["asked"] == 0 and p["q_total"] == 0):
-        return ""
-    lines = ["", "ملف الطالب ده عندك (اتعامل معاه بشكل شخصي مش عام):"]
+        return ("\n".join(lines) + "\n") if len(lines) > 2 else ""
     if p["q_total"]:
         pct = round(100 * p["q_right"] / p["q_total"])
         level = ("ممتاز" if pct >= 85 else "كويس" if pct >= 70 else
@@ -1951,6 +2018,7 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 async def start_quiz(msg, cid, uid):
     course = course_by_id(cid)
+    qn = get_settings(user_rec(uid)).get("qn", 5)
     chunks = pick_quiz_chunks(cid, n=12 if (llm.available(CFG) and llm_quota_ok(uid)) else 26)
     if not chunks:
         await msg.reply_text("الملف ده مش مفهرس 😕")
@@ -1960,7 +2028,7 @@ async def start_quiz(msg, cid, uid):
     if llm.available(CFG) and llm_quota_ok(uid):
         try:
             u0 = user_rec(uid)
-            questions = llm.make_quiz(chunks, course["name"], CFG, n=5,
+            questions = llm.make_quiz(chunks, course["name"], CFG, n=qn,
                                       student_ctx=student_ctx(u0, cid, course["name"]))
             if questions:
                 llm_quota_bump(uid)
@@ -1968,7 +2036,7 @@ async def start_quiz(msg, cid, uid):
             log.warning("gemini quiz failed: %s", e)
 
     if not questions:
-        questions = quiz_engine.generate_quiz(chunks, n=5)
+        questions = quiz_engine.generate_quiz(chunks, n=qn)
 
     if not questions:
         await msg.reply_text("مش قادر أطلّع كويز كويس من الجزء ده 😕 جرّب تاني.")

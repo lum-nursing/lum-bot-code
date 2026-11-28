@@ -193,4 +193,34 @@ def _errlog():
 
 _errlog()
 
+
+# --- student settings (appended 4:29) ---
+def _settings():
+    def chk(name, cond, detail=""):
+        if cond: PASS[0] += 1; print("PASS", name)
+        else: FAIL[0] += 1; print("FAIL:", name, "|", detail)
+    u = {}
+    bot.cycle_settings(u, "exp")
+    chk("exp cycles to تفصيلي? (from متوسط)", bot.get_settings(u)["exp"] == "تفصيلي",
+        bot.get_settings(u).get("exp"))
+    bot.cycle_settings(u, "exp")
+    chk("exp cycles to من الصفر", bot.get_settings(u)["exp"] == "من الصفر")
+    ctx = bot.student_ctx(u, "cX", "X")
+    chk("settings ctx injected without profile", "أول مرة" in ctx, ctx[:80])
+    u2 = {}
+    chk("defaults produce empty ctx", bot.student_ctx(u2, "cX", "X") == "")
+    bot.cycle_settings(u, "lang")
+    chk("lang cycles ar->mix", bot.get_settings(u)["lang"] == "mix")
+    chk("mix ctx line", "المصطلحات العلمية English" in bot.student_ctx(u, "cX", "X"))
+    bot.cycle_settings(u, "qn")
+    chk("qn toggles 5->10", bot.get_settings(u)["qn"] == 10)
+    bot.cycle_settings(u, "ntf")
+    chk("ntf toggles off", bot.get_settings(u)["ntf"] is False)
+    kb = bot.settings_keyboard(u)
+    labels = " ".join(b.text for row in kb.inline_keyboard for b in row)
+    chk("settings kb shows values", "من الصفر" in labels and "10" in labels and "مقفولة" in labels, labels)
+    print("===== settings: done =====")
+
+_settings()
+
 sys.exit(FAIL[0])
