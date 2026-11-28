@@ -73,21 +73,30 @@ def _gemini_call(prompt, key, timeout=40):
     last_err = None
     for model in [GEMINI_MODEL] + GEMINI_FALLBACK_MODELS:
         api = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-        try:
-            r = requests.post(api, params={"key": key}, json=body, timeout=timeout)
-            if r.status_code != 200:
-                # never log r.url or the raw HTTPError here: both carry the API key
-                last_err = f"{model}: HTTP {r.status_code}"
-                continue
-            data = r.json()
-            cand = data["candidates"][0]
-            text = "".join(p.get("text", "") for p in cand.get("content", {}).get("parts", []))
-            if text.strip():
-                return text
-            last_err = f"{model}: empty response ({cand.get('finishReason')})"
-        except requests.RequestException as e:
-            last_err = f"{model}: {type(e).__name__}"
-            continue
+        # some models (e.g. -lite) reject thinkingBudget: 0 -> retry once without it
+        bodies = [body, {k: v for k, v in body.items() if k != "generationConfig"} | {
+            "generationConfig": {k2: v2 for k2, v2 in body["generationConfig"].items()
+                                 if k2 != "thinkingConfig"}}]
+        for b in bodies:
+            try:
+                r = requests.post(api, params={"key": key}, json=b, timeout=timeout)
+                if r.status_code == 400 and b is bodies[0]:
+                    continue  # retry without thinkingConfig
+                if r.status_code != 200:
+                    # never log r.url or the raw HTTPError here: both carry the API key
+                    last_err = f"{model}: HTTP {r.status_code}"
+                    break
+                data = r.json()
+                cand = data["candidates"][0]
+                text = "".join(p.get("text", "") for p in cand.get("content", {}).get("parts", []))
+                if text.strip():
+                    return text
+                last_err = f"{model}: empty response ({cand.get('finishReason')})"
+                break
+            except requests.RequestException as e:
+                last_err = f"{model}: {type(e).__name__}"
+                break
+        continue
     raise RuntimeError(f"all gemini models failed: {last_err}")
 
 
