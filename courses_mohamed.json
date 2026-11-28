@@ -1,0 +1,10 @@
+[
+    {"id": "obgyn_theory", "name": "تمريض النسا والتوليد - نظري", "emoji": "🤰", "file": "obgyn_theory.pdf"},
+    {"id": "obgyn_practical", "name": "تمريض النسا والتوليد - عملي", "emoji": "🩺", "file": "obgyn_practical.pdf"},
+    {"id": "obgyn_handbook", "name": "Obstetrics & Gynecology (Dr. Mohamed)", "emoji": "📕", "file": "obgyn_handbook.pdf"},
+    {"id": "research", "name": "البحث العلمي / Nursing Research", "emoji": "🔬", "file": "research.pdf"},
+    {"id": "informatics", "name": "المعلوماتية وجودة الرعاية", "emoji": "💻", "file": "informatics.pdf"},
+    {"id": "teaching", "name": "طرق واستراتيجيات التدريس", "emoji": "👩‍🏫", "file": "teaching.pdf"},
+    {"id": "english", "name": "إنجليزي طبي (Hospital English + Terminology)", "emoji": "🇬🇧", "file": "english.pdf"},
+    {"id": "sci_thinking", "name": "التفكير العلمي", "emoji": "🧠", "file": "sci_thinking.pdf"}
+]

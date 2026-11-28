@@ -1,0 +1,7 @@
+config.json
+data/
+bot.log
+nightwork.log
+__pycache__/
+*.zip
+.vault/

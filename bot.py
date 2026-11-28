@@ -1,0 +1,1821 @@
+# -*- coding: utf-8 -*-
+"""
+LUM Nursing bot - Telegram bot for Mohamed's nursing class.
+
+Sections:
+  1. المذاكرة: study any indexed file -> ask questions (page-cited from the
+     file itself) or take an auto-corrected MCQ quiz. Ships with NO built-in
+     content: subjects appear as students upload files and the admin approves.
+  2. أدوات PDF: merge, split/extract pages, compress, pages->images.
+  3. المكتبة المشتركة: any student uploads -> admin approves -> everyone can
+     download it AND study it (approved PDFs are auto-indexed).
+  4. 🤖 ذكاء اصطناعي: general AI chat (Gemini free tier), daily per-user quota.
+
+Brain modes: Gemini key present -> generated Egyptian-colloquial answers/quizzes;
+otherwise exact file passages + heuristic MCQs. Works fully without the key.
+
+Admin: /admin <claim_code> (config.admin_claim_code), then /stats /reload.
+"""
+import json
+import logging
+import os
+import random
+import re
+import time
+from datetime import date, datetime, time as dtime
+from zoneinfo import ZoneInfo
+
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
+                          ContextTypes, MessageHandler, filters)
+
+import llm
+import pdf_tools
+import quiz_engine
+import translate as tr_mod
+from ar_terms import expand_query
+from exams import parse_exam_date, reminder_text
+from ingest import index_pdf_into
+from search_engine import SearchEngine
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+DATA = os.path.join(BASE, "data")
+STATE_PATH = os.path.join(DATA, "state.json")
+INDEX_PATH = os.path.join(DATA, "index.json")
+CONFIG_PATH = os.path.join(BASE, "config.json")
+LIB_DIR = os.path.join(DATA, "library")
+LIB_PENDING = os.path.join(LIB_DIR, "pending")
+LIB_APPROVED = os.path.join(LIB_DIR, "approved")
+LIB_META = os.path.join(LIB_DIR, "library.json")
+TMP_DIR = os.path.join(DATA, "tmp")
+for d in (LIB_PENDING, LIB_APPROVED, TMP_DIR):
+    os.makedirs(d, exist_ok=True)
+
+logging.basicConfig(level=logging.INFO,
+                    format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+# httpx logs full request URLs (token!) at INFO - keep it quiet
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
+log = logging.getLogger("lum-nursing")
+
+
+# ---------- config / state ----------
+
+def load_config():
+    with open(CONFIG_PATH, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def load_json(path, default):
+    if os.path.exists(path):
+        try:
+            with open(path, encoding="utf-8") as f:
+                return json.load(f)
+        except (json.JSONDecodeError, OSError):
+            pass
+    return default
+
+
+def save_json(path, obj):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
+CFG = load_config()
+for _env_k, _cfg_k in [("GEMINI_API_KEY", "gemini_api_key"),
+                       ("CLAUDE_API_KEY", "claude_api_key"),
+                       ("ADMIN_CLAIM_CODE", "admin_claim_code")]:
+    _v = os.environ.get(_env_k)
+    if _v:
+        CFG[_cfg_k] = _v
+
+# Restore state from the HF backup before STATE/LIB/ENGINE load below.
+try:
+    import hf_sync
+    _hr = hf_sync.restore()
+    if _hr != "disabled":
+        log.info("hf restore: %s", _hr)
+except Exception as _he:  # noqa: BLE001
+    log.warning("hf restore skipped: %s", _he)
+
+STATE_MIRRORS = [STATE_PATH,
+                 "/downloads/pdf-bot-backup/state.json",
+                 os.path.expanduser("~/lum-state-backup.json")]
+
+
+def load_state_resilient():
+    """Newest parseable copy wins; sandbox reverts can roll back any single path."""
+    default = {"users": {}, "admins": [],
+               "stats": {"questions": 0, "quizzes": 0, "uploads": 0, "ai": 0}}
+    best, best_mtime = None, -1
+    for p in STATE_MIRRORS:
+        if os.path.exists(p):
+            try:
+                with open(p, encoding="utf-8") as f:
+                    data = json.load(f)
+                m = os.path.getmtime(p)
+                if m > best_mtime and isinstance(data, dict) and "users" in data:
+                    best, best_mtime = data, m
+            except (json.JSONDecodeError, OSError):
+                continue
+    return best if best is not None else default
+
+
+STATE = load_state_resilient()
+LIB = load_json(LIB_META, {"next_id": 1, "files": []})
+ENGINE = SearchEngine.load(INDEX_PATH) if os.path.exists(INDEX_PATH) else SearchEngine()
+
+LAST_UPDATE_TS = 0.0
+START_TS = time.time()
+
+
+def start_health_server():
+    """Tiny HTTP endpoint so hosts (Render) and keep-alive pings can check liveness."""
+    import http.server
+    import threading
+    port = int(os.environ.get("PORT", "7860"))
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            age = int(time.time() - LAST_UPDATE_TS) if LAST_UPDATE_TS else None
+            body = json.dumps({"ok": True,
+                               "uptime_s": int(time.time() - START_TS),
+                               "last_update_age_s": age}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("0.0.0.0", port), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    log.info("health server listening on :%s", port)
+
+
+async def _heartbeat(update: Update, ctx):
+    """Catch-all (last group): proves the updates queue is being consumed."""
+    global LAST_UPDATE_TS
+    LAST_UPDATE_TS = time.time()
+
+
+async def hf_backup_job(ctx):
+    try:
+        import asyncio
+        import hf_sync
+        r = await asyncio.to_thread(hf_sync.backup)
+        if r != "disabled":
+            log.info("hf backup: %s", r)
+    except Exception as e:  # noqa: BLE001
+        log.warning("hf backup job failed: %s", e)
+
+GEMINI_KEY = llm.get_key(CFG)
+DAILY_LLM_LIMIT = int(CFG.get("daily_llm_limit_per_user", 30))
+AUTO_APPROVE = bool(CFG.get("library_auto_approve", False))
+
+
+def save_state():
+    for p in STATE_MIRRORS:
+        try:
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            save_json(p, STATE)
+        except OSError:
+            pass
+
+
+def save_lib():
+    save_json(LIB_META, LIB)
+
+
+# ---------- dynamic course list ----------
+
+def all_courses():
+    """Subjects the study section can use: config courses with files present
+    (none in the public build) + approved indexed library files."""
+    out = []
+    for c in CFG.get("courses", []):
+        out.append({"id": c["id"], "name": c["name"],
+                    "emoji": c.get("emoji", "📚"), "pages": c.get("pages")})
+    for f in LIB["files"]:
+        if f["status"] == "approved" and f.get("indexed"):
+            out.append({"id": f"lib_{f['id']}", "name": os.path.splitext(f["name"])[0],
+                        "emoji": "📄", "pages": f.get("pages"),
+                        "by": f.get("by", "")})
+    return out
+
+
+CAIRO = ZoneInfo("Africa/Cairo")
+
+
+def course_by_id(cid):
+    for c in all_courses():
+        if c["id"] == cid:
+            return c
+    return None
+
+
+def user_rec(uid):
+    return STATE["users"].setdefault(str(uid), {})
+
+
+def is_admin(uid):
+    return uid in STATE.get("admins", []) or uid in CFG.get("admin_ids", [])
+
+
+def llm_quota_ok(uid):
+    u = user_rec(uid)
+    today = time.strftime("%Y-%m-%d")
+    if u.get("llm_day") != today:
+        u["llm_day"], u["llm_used"] = today, 0
+    return u.get("llm_used", 0) < DAILY_LLM_LIMIT
+
+
+def llm_quota_bump(uid):
+    u = user_rec(uid)
+    u["llm_used"] = u.get("llm_used", 0) + 1
+
+
+def md_escape(text):
+    for ch in ("_", "*", "`", "["):
+        text = text.replace(ch, "\\" + ch)
+    return text
+
+
+async def need_gemini(msg):
+    await msg.reply_text(
+        "الميزة دي محتاجة مفتاح الـ AI - لسه مش متوصل 🔑\n"
+        "(مفتاح Gemini المجاني بيتوصل في دقيقتين وكل حاجة هتشتغل).")
+
+
+# tool key -> (button label, needs param prompt or None, accepts images/office)
+TOOLS_META = {
+    "merge":    ("🔗 دمج ملفات PDF", "multi_pdf"),
+    "img2pdf":  ("🖼 صور إلى PDF", "multi_img"),
+    "office2pdf": ("🔄 أوفيس إلى PDF", "office"),
+    "split":    ("✂️ تقسيم/استخراج صفحات", "ابعت ملف الـ PDF"),
+    "delpages": ("🗑 حذف صفحات", "ابعت ملف الـ PDF"),
+    "reorder":  ("🔀 ترتيب الصفحات", "ابعت ملف الـ PDF"),
+    "rotate":   ("🔄 تدوير الصفحات", "ابعت ملف الـ PDF"),
+    "pagenum":  ("🔢 ترقيم الصفحات", None),
+    "watermark": ("💧 علامة مائية", "ابعت ملف الـ PDF"),
+    "lock":     ("🔐 قفل برمز سري", "ابعت ملف الـ PDF"),
+    "unlock":   ("🔓 فك القفل", "ابعت ملف الـ PDF"),
+    "compress": ("🗜 ضغط حجم PDF", None),
+    "toword":   ("📝 PDF إلى وورد", None),
+    "toppt":    ("📊 PDF إلى بوربوينت", None),
+    "totext":   ("📄 استخراج النص", None),
+    "toimg":    ("🖼 PDF إلى صور", "ابعت ملف الـ PDF"),
+}
+
+PARAM_PROMPTS = {
+    "split": "اكتب الصفحات اللي عايزها (مثال: 1-5 أو 3,7,10-12):",
+    "delpages": "اكتب الصفحات اللي عايز تمسحها (مثال: 2,5-7):",
+    "reorder": "اكتب الترتيب الجديد كاملًا (مثال: 3,1,2,4-8 - لازم يغطي كل الصفحات):",
+    "rotate": "اكتب الصفحات والزاوية (مثال: 1-3 90 أو all 180 - الزوايا: 90/180/270):",
+    "watermark": "اكتب نص العلامة المائية (مثال: LUM Nursing):",
+    "lock": "اكتب الرمز السري اللي هيقفل الملف 🔐:",
+    "unlock": "اكتب الرمز السري عشان أفك القفل 🔓:",
+    "toimg": "اكتب الصفحات اللي تتحول لصور (حد أقصى 5، مثال: 1-3):",
+}
+
+
+def fmt_size(n):
+    return f"{n/1024/1024:.1f}MB" if n >= 1024 * 1024 else f"{n/1024:.0f}KB"
+
+
+# ---------- keyboards ----------
+
+def home_keyboard():
+    rows = []
+    for c in all_courses()[:22]:
+        rows.append([InlineKeyboardButton(f"{c['emoji']} {c['name'][:44]}",
+                                          callback_data=f"c:{c['id']}")])
+    rows.append([InlineKeyboardButton("🛠 أدوات PDF", callback_data="tools"),
+                 InlineKeyboardButton("📂 المكتبة", callback_data="lib")])
+    rows.append([InlineKeyboardButton("⏳ امتحاناتي", callback_data="exams"),
+                 InlineKeyboardButton("🃏 فلاش كاردز", callback_data="flash")])
+    rows.append([InlineKeyboardButton("🌐 ترجمة", callback_data="tr"),
+                 InlineKeyboardButton("🤖 ذكاء اصطناعي", callback_data="ai")])
+    return InlineKeyboardMarkup(rows)
+
+
+def mode_keyboard(cid):
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("❓ اسأل في الملف", callback_data=f"m:ask:{cid}"),
+         InlineKeyboardButton("📝 كويزني", callback_data=f"m:quiz:{cid}")],
+        [InlineKeyboardButton("📑 لخص صفحات", callback_data=f"m:sum:{cid}"),
+         InlineKeyboardButton("🖨 كويز للطباعة", callback_data=f"m:print:{cid}")],
+        [InlineKeyboardButton("📅 خطة مذاكرة", callback_data=f"m:plan:{cid}"),
+         InlineKeyboardButton("🔥 مراجعة مركزة", callback_data=f"m:cram:{cid}")],
+        [InlineKeyboardButton("🧠 ملفي في المادة", callback_data=f"m:prof:{cid}")],
+        [InlineKeyboardButton("⬅️ الرئيسية", callback_data="home")],
+    ])
+
+
+def tools_keyboard():
+    order = ["merge", "img2pdf", "office2pdf", "split", "delpages", "reorder",
+             "rotate", "pagenum", "watermark", "lock", "unlock", "compress",
+             "toword", "toppt", "totext", "toimg"]
+    rows = []
+    for i in range(0, len(order), 2):
+        row = [InlineKeyboardButton(TOOLS_META[k][0], callback_data=f"t:{k}")
+               for k in order[i:i + 2]]
+        rows.append(row)
+    rows.append([InlineKeyboardButton("⬅️ الرئيسية", callback_data="home")])
+    return InlineKeyboardMarkup(rows)
+
+
+def tr_keyboard():
+    rows = [[InlineKeyboardButton(tr_mod.MODES[k], callback_data=f"tr:{k}")]
+            for k in ("g", "gai", "lit", "acad", "exp")]
+    rows.append([InlineKeyboardButton("⬅️ الرئيسية", callback_data="home")])
+    return InlineKeyboardMarkup(rows)
+
+
+def quiz_options_keyboard(qidx, opts):
+    letters = ["A", "B", "C", "D"]
+    return InlineKeyboardMarkup(
+        [[InlineKeyboardButton(f"{letters[i]}. {o}", callback_data=f"q:{qidx}:{i}")]
+         for i, o in enumerate(opts)])
+
+
+# ---------- helpers ----------
+
+async def send_long(msg, text, **kw):
+    MAX = 4000
+    for i in range(0, len(text), MAX):
+        await msg.reply_text(text[i:i + MAX], **(kw if i == 0 else {}))
+
+
+def format_passage_answer(hits, course):
+    parts = [f"📖 لقيتلك ده في *{md_escape(course['name'])}*:"]
+    for h in hits[:2]:
+        excerpt = h["text"].strip()
+        if len(excerpt) > 750:
+            excerpt = excerpt[:750].rsplit(" ", 1)[0] + "…"
+        parts.append(f"\n*(صفحة {h['page']})*\n{md_escape(excerpt)}")
+    parts.append("\n_ده نص الملف حرفيًا. اسأل تاني لو عايز توضيح أكتر._")
+    return "\n".join(parts)
+
+
+def pick_quiz_chunks(cid, n=12):
+    docs = [d for d in ENGINE.docs if d["course"] == cid]
+    random.shuffle(docs)
+    return docs[:n]
+
+
+def clean_tmp(prefix):
+    for f in os.listdir(TMP_DIR):
+        if f.startswith(prefix):
+            try:
+                os.remove(os.path.join(TMP_DIR, f))
+            except OSError:
+                pass
+
+
+# ---------- commands ----------
+
+WELCOME = ("أهلاً بيك في *LUM Nursing* 🎓\n\n"
+           "• *المذاكرة*: اختار ملف من القائمة واسأل فيه (الإجابة منه برقم الصفحة) أو اتكويز MCQ يتصححلك فورًا\n"
+           "• *🛠 أدوات PDF*: دمج، فصل صفحات، ضغط، تحويل لصور\n"
+           "• *📂 المكتبة*: ارفع ملف يفيد الدفعة (بعد مراجعة الإدمن بيظهر للكل وبيتدرس منه)\n"
+           "• *🤖 ذكاء اصطناعي*: اسأل أي سؤال عام\n\n"
+           "اختار من القائمة 👇")
+
+
+async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    u = user_rec(update.effective_user.id)
+    u["name"] = update.effective_user.full_name
+    u.pop("pending", None)
+    save_state()
+    await update.message.reply_text(WELCOME, parse_mode="Markdown",
+                                    reply_markup=home_keyboard())
+
+
+async def cmd_help(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "• /start - القائمة الرئيسية\n"
+        "• /quiz - كويز في الملف المختار\n"
+        "• /cancel - يلغي أي عملية واقفة (دمج/رفع/ذكاء اصطناعي)")
+
+
+async def cmd_cancel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    u = user_rec(update.effective_user.id)
+    u.pop("pending", None)
+    save_state()
+    await update.message.reply_text("اتلغت ✅", reply_markup=home_keyboard())
+
+
+async def cmd_admin(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    code = " ".join(ctx.args).strip().lower() if ctx.args else ""
+    if is_admin(uid):
+        await update.message.reply_text("إنت أدمن أصلاً ✅")
+        return
+    if code and code == (CFG.get("admin_claim_code") or "").strip().lower():
+        STATE.setdefault("admins", []).append(uid)
+        save_state()
+        await update.message.reply_text("تمام، إنت الأدمن ✅ جرّب /stats")
+    else:
+        await update.message.reply_text("الأمر ده للأدمن بس.")
+
+
+async def cmd_stats(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user.id):
+        await update.message.reply_text("الأمر ده للأدمن بس.")
+        return
+    s = STATE["stats"]
+    pending = sum(1 for f in LIB["files"] if f["status"] == "pending")
+    approved = sum(1 for f in LIB["files"] if f["status"] == "approved")
+    await update.message.reply_text(
+        f"👥 طلاب: {len(STATE['users'])}\n"
+        f"❓ أسئلة مذاكرة: {s.get('questions', 0)}\n"
+        f"📝 كويزات: {s.get('quizzes', 0)}\n"
+        f"🤖 أسئلة AI: {s.get('ai', 0)}\n"
+        f"📂 المكتبة: {approved} معتمد / {pending} مستني مراجعة\n"
+        f"🤖 AI ({llm.get_provider(CFG)}): {'شغال' if llm.available(CFG) else 'مش متوصل (وضع المقاطع)'}\n"
+        f"🗂 مقاطع الفهرس: {len(ENGINE.docs)}")
+
+
+async def cmd_reload(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    global ENGINE
+    if not is_admin(update.effective_user.id):
+        return
+    if os.path.exists(INDEX_PATH):
+        ENGINE = SearchEngine.load(INDEX_PATH)
+    await update.message.reply_text(f"اتحدّث ✅ مقاطع الفهرس: {len(ENGINE.docs)}")
+
+
+async def cmd_quiz(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    u = user_rec(update.effective_user.id)
+    cid = u.get("course")
+    if not cid or not course_by_id(cid):
+        await update.message.reply_text("اختار ملف الأول 👇", reply_markup=home_keyboard())
+        return
+    await start_quiz(update.message, cid, update.effective_user.id)
+
+
+# ---------- buttons ----------
+
+async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    await q.answer()
+    uid = update.effective_user.id
+    u = user_rec(uid)
+    data = q.data or ""
+
+    if data == "home":
+        u.pop("pending", None)
+        save_state()
+        await q.edit_message_text("اختار من القائمة 👇", reply_markup=home_keyboard())
+        return
+
+    if data == "exams":
+        await show_exams(q.message, uid, edit=q)
+        return
+
+    if data == "ex:add":
+        u["pending"] = {"kind": "exam:subject"}
+        save_state()
+        await q.edit_message_text(
+            "⏳ تسجيل امتحان جديد:\nاكتب اسم المادة (مثال: نسا وتوليد نظري):",
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("❌ إلغاء", callback_data="exams")]]))
+        return
+
+    if data == "ex:del":
+        exams = u.get("exams", [])
+        rows = [[InlineKeyboardButton(f"🗑 {e['subject']} - {e['date']}",
+                                      callback_data=f"ex:rm:{i}")]
+                for i, e in enumerate(exams)]
+        rows.append([InlineKeyboardButton("⬅️ رجوع", callback_data="exams")])
+        await q.edit_message_text("اختار الامتحان اللي عايز تمسحه:",
+                                  reply_markup=InlineKeyboardMarkup(rows))
+        return
+
+    if data.startswith("ex:rm:"):
+        i = int(data.split(":")[2])
+        exams = u.get("exams", [])
+        if 0 <= i < len(exams):
+            gone = exams.pop(i)
+            save_state()
+            await q.edit_message_text(f"اتمسح ✅ {gone['subject']}")
+        await show_exams(q.message, uid)
+        return
+
+    if data == "flash":
+        cid = u.get("course")
+        if cid and course_by_id(cid) and any(d["course"] == cid for d in ENGINE.docs):
+            await q.edit_message_text("ثانية واحدة بجهز الكروت… ⏳")
+            await start_flash(q.message, cid, uid)
+            return
+        rows = [[InlineKeyboardButton(f"{c['emoji']} {c['name'][:40]}",
+                                      callback_data=f"fc:c:{c['id']}")]
+                for c in all_courses()[:20]
+                if any(d["course"] == c["id"] for d in ENGINE.docs)]
+        rows.append([InlineKeyboardButton("⬅️ الرئيسية", callback_data="home")])
+        await q.edit_message_text("🃏 فلاش كاردز في أنهي ملف؟",
+                                  reply_markup=InlineKeyboardMarkup(rows))
+        return
+
+    if data.startswith("fc:c:"):
+        cid = data.split(":", 2)[2]
+        u["course"] = cid
+        save_state()
+        await q.edit_message_text("ثانية واحدة بجهز الكروت… ⏳")
+        await start_flash(q.message, cid, uid)
+        return
+
+    if data == "fc:show":
+        fl = u.get("flash")
+        if not fl:
+            return
+        card = fl["cards"][fl["idx"]]
+        body = f"🃏 *{md_escape(card['front'])}*\n\n{md_escape(card['back'])}"
+        if card.get("page"):
+            body += f"\n📄 صفحة {card['page']}"
+        await q.edit_message_text(
+            body, parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("✅ عارفها", callback_data="fc:know"),
+                InlineKeyboardButton("❌ لسه", callback_data="fc:dont")]]))
+        return
+
+    if data in ("fc:know", "fc:dont"):
+        fl = u.get("flash")
+        if not fl:
+            return
+        if data == "fc:know":
+            fl["known"] += 1
+        fl["idx"] += 1
+        save_state()
+        await send_next_flash(q.message, uid)
+        return
+
+    if data == "ai":
+        if not llm.available(CFG):
+            await q.edit_message_text(
+                "🤖 قسم الذكاء الاصطناعي لسه مش متفعل - جاري توصيل المفتاح المجاني.\n"
+                "جرب المذاكرة أو أدوات PDF دلوقتي 👇",
+                reply_markup=InlineKeyboardMarkup(
+                    [[InlineKeyboardButton("⬅️ الرئيسية", callback_data="home")]]))
+            return
+        u["pending"] = {"kind": "ai"}
+        save_state()
+        await q.edit_message_text(
+            "🤖 اسأل أي حاجة - ملخص، شرح، ترجمة، سؤال عام… واكتب /cancel لما تخلص.")
+        return
+
+    if data.startswith("c:"):
+        cid = data[2:]
+        course = course_by_id(cid)
+        if not course:
+            await q.edit_message_text("الملف ده مش متاح دلوقتي.",
+                                      reply_markup=InlineKeyboardMarkup(
+                                          [[InlineKeyboardButton("⬅️ الرئيسية", callback_data="home")]]))
+            return
+        u["course"] = cid
+        save_state()
+        line = f"{course['emoji']} *{md_escape(course['name'])}*\n"
+        if course.get("pages"):
+            line += f"📄 {course['pages']} صفحة مفهرسة\n"
+        await q.edit_message_text(line + "\nعايز تعمل إيه؟",
+                                  parse_mode="Markdown", reply_markup=mode_keyboard(cid))
+        return
+
+    if data.startswith("m:ask:"):
+        cid = data.split(":", 2)[2]
+        u["course"], u["pending"] = cid, {"kind": "ask"}
+        save_state()
+        await q.edit_message_text(
+            "اسأل براحتك 👇 (عربي أو إنجليزي) وهجيبلك الإجابة من الملف برقم الصفحة.")
+        return
+
+    if data.startswith("m:quiz:"):
+        cid = data.split(":", 2)[2]
+        u["course"] = cid
+        save_state()
+        await q.edit_message_text("ثانية واحدة بجهز الكويز… ⏳")
+        await start_quiz(q.message, cid, uid)
+        return
+
+    if data == "tr":
+        await q.edit_message_text("🌐 *الترجمة* - اختار الوضع:", parse_mode="Markdown",
+                                  reply_markup=tr_keyboard())
+        return
+
+    if data.startswith("tr:"):
+        mode = data.split(":")[1]
+        if mode in tr_mod.AI_MODES and not llm.available(CFG):
+            await need_gemini(q.message)
+            return
+        u["pending"] = {"kind": f"tr:{mode}"}
+        save_state()
+        await q.edit_message_text(
+            f"🌐 {tr_mod.MODES[mode]}\n\nابعت النص (عربي ← إنجليزي تلقائي) وأنا أترجمه 👇")
+        return
+
+    if data == "simpler":
+        qa = u.get("last_qa")
+        if not qa or not llm.available(CFG):
+            if not llm.available(CFG):
+                await need_gemini(q.message)
+            return
+        if not llm_quota_ok(uid):
+            await q.answer("وصلت للحد اليومي 🙏", show_alert=True)
+            return
+        await q.edit_message_text("ببسّطها… 🧒")
+        try:
+            ans = llm.explain_simpler(qa["q"], qa["a"], CFG)
+            llm_quota_bump(uid)
+            save_state()
+            await q.message.reply_text("🧒 *أبسط من كده مفيش:*\n\n" + ans,
+                                       parse_mode=None)
+        except Exception as e:
+            log.warning("simpler failed: %s", e)
+            await q.message.reply_text("حصلت مشكلة 😕 جرّب تاني.")
+        return
+
+    if data.startswith("m:sum:"):
+        cid = data.split(":", 2)[2]
+        if not llm.available(CFG):
+            await need_gemini(q.message)
+            return
+        course = course_by_id(cid)
+        pages = sorted({d["page"] for d in ENGINE.docs if d["course"] == cid})
+        if not pages:
+            return
+        u["pending"] = {"kind": f"sum:{cid}"}
+        save_state()
+        await q.edit_message_text(
+            f"📑 الملف من صفحة {pages[0]} لـ {pages[-1]}.\nاكتب الصفحات اللي عايز تلخصها (مثال: 10-15 أو 3,7):")
+        return
+
+    if data.startswith("m:print:"):
+        cid = data.split(":", 2)[2]
+        await q.edit_message_text("بجهز كويز للطباعة… ⏳")
+        await make_printable_quiz(q.message, cid, uid)
+        return
+
+    if data.startswith("m:prof:"):
+        cid = data.split(":", 2)[2]
+        course = course_by_id(cid)
+        p = (u.get("profile") or {}).get(cid)
+        if not p or (not p.get("asked") and not p.get("q_total")):
+            await q.edit_message_text(
+                f"🧠 لسه مفيش ملف ليك في *{md_escape(course['name'])}*.\n"
+                "اسأل وادخل كويزات وأنا هبني مستواك وأظبط الشرح عليك 💪",
+                parse_mode="Markdown")
+            return
+        pct = round(100 * p["q_right"] / p["q_total"]) if p["q_total"] else 0
+        level = ("ممتاز 🏆" if pct >= 85 else "كويس 👏" if pct >= 70 else
+                 "متوسط 📈" if pct >= 50 else "محتاج تركيز 💪")
+        txt = (f"🧠 *ملفك في {md_escape(course['name'])}*\n\n"
+               f"📊 المستوى: {level}\n"
+               f"❓ أسئلة سألتها: {p['asked']}\n"
+               f"📝 كويزات: {p['quizzes']} ({p['q_right']}/{p['q_total']} صح"
+               + (f" = {pct}%" if p["q_total"] else "") + ")\n")
+        if p["mistakes"]:
+            txt += "\n⚠️ *نقط ضعفك (راجعها):*\n" + "\n".join(
+                f"• {md_escape(m)}" for m in p["mistakes"][-5:])
+            txt += "\n\nالكويزات الجاية هتركّز عليهم تلقائي 😉"
+        await q.edit_message_text(txt, parse_mode="Markdown")
+        return
+
+    if data.startswith("m:cram:"):
+        cid = data.split(":", 2)[2]
+        if not llm.available(CFG):
+            await need_gemini(q.message)
+            return
+        if not llm_quota_ok(uid):
+            await q.answer("وصلت للحد اليومي 🙏", show_alert=True)
+            return
+        course = course_by_id(cid)
+        exams = sorted((e for e in u.get("exams", [])
+                        if e["date"] >= date.today().isoformat()), key=lambda x: x["date"])
+        ex = next((e for e in exams
+                   if e["subject"].lower() in course["name"].lower()
+                   or course["name"].lower() in e["subject"].lower()), None)
+        if ex:
+            days_left = (date.fromisoformat(ex["date"]) - date.today()).days
+            exam_label = f"{ex['subject']} ({ex['date']})"
+        else:
+            days_left = 1
+            exam_label = course["name"]
+        chunks = pick_quiz_chunks(cid, n=16)
+        if not chunks:
+            await q.answer("الملف ده مش مفهرس 😕", show_alert=True)
+            return
+        await q.edit_message_text("🔥 بجهزلك مراجعة مركزة... دقيقة")
+        try:
+            text = llm.cram_session(course["name"], chunks, exam_label, days_left, CFG,
+                                    student_ctx=student_ctx(u, cid, course["name"]))
+            llm_quota_bump(uid)
+            await send_long(q.message, "🔥 *مراجعة مركزة - " + md_escape(course["name"]) + "*\n\n" + text,
+                            parse_mode=None)
+        except Exception as e:
+            log.warning("cram failed: %s", e)
+            await q.message.reply_text("حصلت مشكلة وأنا بجهز المراجعة 😕 جرّب تاني.")
+        return
+
+    if data.startswith("m:plan:"):
+        cid = data.split(":", 2)[2]
+        if not llm.available(CFG):
+            await need_gemini(q.message)
+            return
+        exams = sorted((e for e in u.get("exams", [])
+                        if e["date"] >= date.today().isoformat()), key=lambda x: x["date"])
+        if exams:
+            days = (datetime.strptime(exams[0]["date"], "%Y-%m-%d").date() - date.today()).days
+            await q.edit_message_text("برسم الخطة… ⏳")
+            await make_study_plan(q.message, cid, uid, max(days, 1), exams[0]["subject"])
+        else:
+            u["pending"] = {"kind": f"plan:{cid}"}
+            save_state()
+            await q.edit_message_text(
+                "📅 مفيش امتحان مسجل للمادة دي. عايز خطة لكام يوم؟ (اكتب رقم، مثال: 14)")
+        return
+
+    if data == "tools":
+        await q.edit_message_text("🛠 *أدوات PDF* - اختار الأداة:", parse_mode="Markdown",
+                                  reply_markup=tools_keyboard())
+        return
+
+    if data.startswith("t:") and data != "t:done":
+        tool = data[2:]
+        if tool not in TOOLS_META:
+            return
+        label, flavor = TOOLS_META[tool]
+        if tool == "office2pdf" and not pdf_tools.office_to_pdf_available():
+            await q.edit_message_text(
+                "أداة أوفيس←PDF محتاجة LibreOffice على السيرفر - لسه مش متظبطة 😕 جرّب باقي الأدوات.",
+                reply_markup=InlineKeyboardMarkup(
+                    [[InlineKeyboardButton("⬅️ الأدوات", callback_data="tools")]]))
+            return
+        u["pending"] = {"kind": f"tool:{tool}", "files": []}
+        save_state()
+        if flavor == "multi_pdf":
+            text = "ابعتلي ملفات الـ PDF (واحد واحد)، ولما تخلص دوس «تم ✅ ادمج»"
+        elif flavor == "multi_img":
+            text = "ابعتلي الصور (واحدة واحدة أو مع بعض)، ولما تخلص دوس «تم ✅ حوّل»"
+        elif flavor == "office":
+            text = "ابعت ملف الأوفيس (Word/PowerPoint/Excel) وهحوله PDF"
+        elif flavor is None:
+            text = "ابعت ملف الـ PDF"
+        else:
+            text = flavor
+        kb = [[InlineKeyboardButton("تم ✅ " + ("ادمج" if tool == "merge" else "حوّل"), callback_data="t:done")]] \
+            if flavor in ("multi_pdf", "multi_img") else []
+        kb.append([InlineKeyboardButton("❌ إلغاء", callback_data="home")])
+        await q.edit_message_text(text, reply_markup=InlineKeyboardMarkup(kb))
+        return
+
+    if data == "t:done":
+        pend = u.get("pending") or {}
+        if pend.get("kind") == "tool:merge" and len(pend.get("files", [])) >= 2:
+            await run_merge(q.message, uid, pend["files"])
+        elif pend.get("kind") == "tool:img2pdf" and pend.get("files"):
+            await run_img2pdf(q.message, uid, pend["files"])
+        else:
+            await q.answer("ابعت الملفات الأول", show_alert=True)
+        return
+
+    if data == "lib":
+        await show_library(q.message, uid, edit=q)
+        return
+
+    if data == "lib:up":
+        u["pending"] = {"kind": "lib:upload"}
+        save_state()
+        await q.edit_message_text(
+            "ابعت الملف (يفضل PDF) وهيتضاف للمكتبة" +
+            ("" if AUTO_APPROVE else " بعد مراجعة الإدمن 👌") +
+            "\n\nلو PDF هيتفهرس كمان وتقدروا تذاكروا منه وتتكويزوا فيه.",
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("❌ إلغاء", callback_data="lib")]]))
+        return
+
+    if data.startswith("lib:get:"):
+        fid = int(data.split(":")[2])
+        entry = next((f for f in LIB["files"] if f["id"] == fid and f["status"] == "approved"), None)
+        if entry and os.path.exists(entry["path"]):
+            with open(entry["path"], "rb") as fh:
+                await q.message.reply_document(fh, filename=entry["name"])
+        else:
+            await q.answer("الملف مش متاح دلوقتي", show_alert=True)
+        return
+
+    if data.startswith("lib:ok:") or data.startswith("lib:no:"):
+        if not is_admin(uid):
+            await q.answer("للأدمن بس", show_alert=True)
+            return
+        fid = int(data.split(":")[2])
+        entry = next((f for f in LIB["files"] if f["id"] == fid), None)
+        if not entry or entry["status"] != "pending":
+            await q.answer("اتحسم قبل كده", show_alert=True)
+            return
+        if data.startswith("lib:ok:"):
+            await approve_file(q, entry)
+        else:
+            try:
+                os.remove(entry["path"])
+            except OSError:
+                pass
+            entry["status"] = "rejected"
+            save_lib()
+            await q.edit_message_text((q.message.text or "") + "\n\n— ❌ اترفض")
+            try:
+                await ctx.bot.send_message(entry["by_id"],
+                                           f"📂 ملفك «{entry['name']}» ماتقبلش للمكتبة، متزعلش 🙏")
+            except Exception:
+                pass
+        return
+
+    if data.startswith("q:"):
+        _, qidx, opt = data.split(":")
+        await handle_quiz_answer(q, uid, int(qidx), int(opt))
+        return
+
+
+# ---------- library ----------
+
+async def approve_file(q, entry):
+    global ENGINE
+    new_path = os.path.join(LIB_APPROVED, os.path.basename(entry["path"]))
+    os.replace(entry["path"], new_path)
+    entry["path"], entry["status"] = new_path, "approved"
+    # index PDFs so students can study/quiz from them
+    if entry["name"].lower().endswith(".pdf"):
+        try:
+            cid = f"lib_{entry['id']}"
+            info = index_pdf_into(ENGINE, new_path, cid, entry["name"])
+            entry["indexed"] = True
+            entry["pages"] = info["pages"]
+            ENGINE.save(INDEX_PATH)
+        except Exception as e:
+            log.warning("indexing approved file failed: %s", e)
+            entry["indexed"] = False
+    save_lib()
+    extra = " واتفهرس للمذاكرة والكويز 📚" if entry.get("indexed") else ""
+    await q.edit_message_text((q.message.text or "") + f"\n\n— ✅ اتقبل{extra}")
+    try:
+        await q.message.reply_document(open(new_path, "rb"), filename=entry["name"])
+    except Exception:
+        pass
+
+
+async def show_library(msg, uid, edit=None):
+    approved = [f for f in LIB["files"] if f["status"] == "approved"]
+    rows = []
+    text_lines = ["📂 *المكتبة المشتركة*"]
+    if not approved:
+        text_lines.append("\nفاضية لسه - كون أول واحد يضيف ملف يفيد الدفعة 👇")
+    else:
+        text_lines.append("")
+        for f in approved[-25:]:
+            mark = " 📚" if f.get("indexed") else ""
+            text_lines.append(f"• {md_escape(f['name'])}{mark} ({fmt_size(f['size'])}) - {md_escape(f['by'])}")
+            rows.append([InlineKeyboardButton(f"⬇️ {f['name'][:40]}", callback_data=f"lib:get:{f['id']}")])
+    rows.append([InlineKeyboardButton("⬆️ ارفع ملف", callback_data="lib:up")])
+    rows.append([InlineKeyboardButton("⬅️ الرئيسية", callback_data="home")])
+    kb = InlineKeyboardMarkup(rows)
+    text = "\n".join(text_lines)
+    if edit:
+        await edit.edit_message_text(text, parse_mode="Markdown", reply_markup=kb)
+    else:
+        await msg.reply_text(text, parse_mode="Markdown", reply_markup=kb)
+
+
+async def handle_library_upload(update: Update, ctx, uid, doc):
+    u = user_rec(uid)
+    safe_name = re.sub(r'[\\/:*?"<>|]', "_", doc.file_name or "file.pdf")
+    fid = LIB["next_id"]
+    LIB["next_id"] += 1
+    path = os.path.join(LIB_PENDING, f"{fid}_{safe_name}")
+    tg_file = await doc.get_file()
+    await tg_file.download_to_drive(path)
+    size = os.path.getsize(path)
+    entry = {"id": fid, "name": safe_name, "path": path,
+             "by": update.effective_user.full_name, "by_id": uid,
+             "date": time.strftime("%Y-%m-%d"), "size": size,
+             "status": "pending", "indexed": False}
+    STATE["stats"]["uploads"] = STATE["stats"].get("uploads", 0) + 1
+    u.pop("pending", None)
+    LIB["files"].append(entry)
+    if AUTO_APPROVE:
+        save_lib()
+        save_state()
+        class FakeQ:
+            message = update.message
+        await approve_file(FakeQ(), entry)
+        await update.message.reply_text("اتضاف للمكتبة ✅ شكرًا لمشاركتك!")
+        return
+    save_lib()
+    save_state()
+    await update.message.reply_text(
+        "وصل ✅ الملف هيتعرض على الإدمن، وأول ما يتقبل هتلاقيه في المكتبة وهجيلك أقولك.")
+    kb = InlineKeyboardMarkup([[
+        InlineKeyboardButton("✅ موافق", callback_data=f"lib:ok:{fid}"),
+        InlineKeyboardButton("❌ ارفض", callback_data=f"lib:no:{fid}")]])
+    for admin_id in STATE.get("admins", []):
+        try:
+            await ctx.bot.send_message(
+                admin_id,
+                f"📂 ملف جديد مستني مراجعتك:\n«{safe_name}» ({fmt_size(size)}) "
+                f"من {update.effective_user.full_name}",
+                reply_markup=kb)
+            with open(path, "rb") as fh:
+                await ctx.bot.send_document(admin_id, fh, filename=safe_name)
+        except Exception as e:
+            log.warning("admin notify failed: %s", e)
+
+
+# ---------- PDF tools ----------
+
+async def handle_tool_document(update: Update, uid, doc):
+    u = user_rec(uid)
+    pend = u.get("pending", {})
+    kind = pend.get("kind", "")
+    tool = kind.split(":")[1] if kind.startswith("tool:") else ""
+    name = (doc.file_name or "").lower()
+
+    if tool == "office2pdf":
+        if not name.endswith((".docx", ".doc", ".pptx", ".ppt", ".xlsx", ".xls")):
+            await update.message.reply_text("ابعت ملف أوفيس (Word/PowerPoint/Excel) 😅")
+            return
+        local = os.path.join(TMP_DIR, f"u{uid}_{int(time.time()*1000)}_{name}")
+        await (await doc.get_file()).download_to_drive(local)
+        await update.message.reply_text("بحول… ⏳")
+        try:
+            out, size = pdf_tools.office_to_pdf(local, TMP_DIR)
+            with open(out, "rb") as fh:
+                await update.message.reply_document(
+                    fh, filename=os.path.splitext(doc.file_name)[0] + ".pdf",
+                    caption=f"✅ اتحول - الحجم: {fmt_size(size)}")
+        except Exception as e:
+            log.warning("office2pdf failed: %s", e)
+            await update.message.reply_text("التحويل فشل 😕")
+        u.pop("pending", None)
+        save_state()
+        clean_tmp(f"u{uid}_")
+        return
+
+    is_pdf = name.endswith(".pdf") or doc.mime_type == "application/pdf"
+    is_img = doc.mime_type and doc.mime_type.startswith("image/")
+
+    if tool == "img2pdf":
+        if not is_img:
+            await update.message.reply_text("ابعت صور (JPG/PNG) 😅")
+            return
+        local = os.path.join(TMP_DIR, f"u{uid}_{int(time.time()*1000)}.img")
+        await (await doc.get_file()).download_to_drive(local)
+        pend.setdefault("files", []).append(local)
+        save_state()
+        await update.message.reply_text(
+            f"وصلت الصورة رقم {len(pend['files'])} ✅ ابعت اللي بعدها أو دوس «تم ✅ حوّل».")
+        return
+
+    if not is_pdf:
+        await update.message.reply_text("ده مش PDF 😅 ابعت ملف PDF")
+        return
+    local = os.path.join(TMP_DIR, f"u{uid}_{int(time.time()*1000)}.pdf")
+    await (await doc.get_file()).download_to_drive(local)
+
+    if tool == "merge":
+        pend.setdefault("files", []).append(local)
+        save_state()
+        await update.message.reply_text(
+            f"وصل الملف رقم {len(pend['files'])} ✅ ابعت اللي بعده، أو دوس «تم ✅ ادمج» لو خلصت.")
+        return
+
+    if tool in PARAM_PROMPTS:
+        u["pending"] = {"kind": f"toolparam:{tool}", "files": [local]}
+        save_state()
+        extra = ""
+        if tool in ("split", "delpages", "rotate", "reorder", "toimg"):
+            try:
+                extra = f" (الملف فيه {pdf_tools.page_count(local)} صفحة)"
+            except Exception:
+                pass
+        await update.message.reply_text(f"وصل ✅{extra}\n{PARAM_PROMPTS[tool]}")
+        return
+
+    # no-param tools: process immediately
+    await update.message.reply_text("شغال عليه… ⏳")
+    await process_simple_tool(update, uid, tool, local)
+
+
+async def process_simple_tool(update: Update, uid, tool, src):
+    u = user_rec(uid)
+    out = src + ".out"
+    try:
+        if tool == "compress":
+            before, after = pdf_tools.compress_pdf(src, out)
+            if after >= before * 0.97:
+                await update.message.reply_text(
+                    f"الملف ده متعصر أصلاً 😄 الضغط مش هيفرق ({fmt_size(before)}).")
+                return
+            pct = (1 - after / before) * 100
+            with open(out, "rb") as fh:
+                await update.message.reply_document(
+                    fh, filename="compressed.pdf",
+                    caption=f"قبل: {fmt_size(before)} ← بعد: {fmt_size(after)} (وفّرت {pct:.0f}%)")
+        elif tool == "pagenum":
+            size = pdf_tools.add_page_numbers(src, out)
+            with open(out, "rb") as fh:
+                await update.message.reply_document(fh, filename="numbered.pdf",
+                                                    caption=f"✅ ترقم - {fmt_size(size)}")
+        elif tool == "totext":
+            txt = src + ".txt"
+            size = pdf_tools.extract_text(src, txt)
+            with open(txt, "rb") as fh:
+                await update.message.reply_document(fh, filename="text.txt",
+                                                    caption=f"✅ النص اتحط في ملف - {fmt_size(size)}")
+        elif tool == "toword":
+            size = pdf_tools.pdf_to_docx(src, src + ".docx")
+            with open(src + ".docx", "rb") as fh:
+                await update.message.reply_document(fh, filename="converted.docx",
+                    caption="✅ اتحول لوورد (نص قابل للتعديل - التنسيق الأصلي مش بيتنقل)")
+        elif tool == "toppt":
+            n, size = pdf_tools.pdf_to_pptx(src, src + ".pptx")
+            with open(src + ".pptx", "rb") as fh:
+                await update.message.reply_document(fh, filename="converted.pptx",
+                    caption=f"✅ {n} صفحة اتحولت شرايع (كل صفحة صورة في سلايد)")
+        else:
+            await update.message.reply_text("أداة مش معروفة 😅")
+            return
+    except Exception as e:
+        log.warning("tool %s failed: %s", tool, e)
+        await update.message.reply_text("حصلت مشكلة في التنفيذ 😕 جرّب ملف تاني.")
+    finally:
+        u.pop("pending", None)
+        save_state()
+        clean_tmp(f"u{uid}_")
+
+
+async def run_img2pdf(msg, uid, files):
+    out = os.path.join(TMP_DIR, f"u{uid}_images.pdf")
+    try:
+        size = pdf_tools.images_to_pdf(files, out)
+    except Exception as e:
+        log.warning("img2pdf failed: %s", e)
+        await msg.reply_text("التحويل فشل 😕")
+        return
+    u = user_rec(uid)
+    u.pop("pending", None)
+    save_state()
+    with open(out, "rb") as fh:
+        await msg.reply_document(fh, filename="images.pdf",
+                                 caption=f"✅ {len(files)} صورة في PDF واحد - {fmt_size(size)}")
+    clean_tmp(f"u{uid}_")
+
+
+async def run_merge(msg, uid, files):
+    out = os.path.join(TMP_DIR, f"u{uid}_merged.pdf")
+    try:
+        size = pdf_tools.merge_pdfs(files, out)
+    except Exception as e:
+        log.warning("merge failed: %s", e)
+        await msg.reply_text("الدمج فشل 😕 جرّب ملفات تانية.")
+        return
+    u = user_rec(uid)
+    u.pop("pending", None)
+    save_state()
+    with open(out, "rb") as fh:
+        await msg.reply_document(fh, filename="merged.pdf",
+                                 caption=f"✅ دمجت {len(files)} ملفات - الحجم: {fmt_size(size)}")
+    clean_tmp(f"u{uid}_")
+
+
+async def handle_range_text(update: Update, uid, text):
+    """Param input for toolparam:* kinds (and legacy tool:*:range)."""
+    u = user_rec(uid)
+    pend = u.get("pending", {})
+    kind = pend.get("kind", "")
+    files = pend.get("files", [])
+    if not files:
+        u.pop("pending", None)
+        save_state()
+        return False
+    src = files[0]
+    tool = kind.split(":")[1] if kind.startswith("toolparam:") else \
+        kind.split(":")[1] if kind.startswith("tool:") else ""
+    out = src + ".out"
+
+    async def send_out(fname, caption):
+        with open(out, "rb") as fh:
+            await update.message.reply_document(fh, filename=fname, caption=caption)
+
+    def finish():
+        u.pop("pending", None)
+        save_state()
+        clean_tmp(f"u{uid}_")
+
+    try:
+        if tool == "split":
+            n_pages, size = pdf_tools.extract_pages(src, text, out)
+            await send_out("extracted.pdf", f"✅ استخرجت {n_pages} صفحة - {fmt_size(size)}")
+            finish()
+        elif tool == "delpages":
+            size = pdf_tools.delete_pages(src, text, out)
+            await send_out("deleted_pages.pdf", f"✅ المسح خلص - {fmt_size(size)}")
+            finish()
+        elif tool == "reorder":
+            size = pdf_tools.reorder_pages(src, text, out)
+            await send_out("reordered.pdf", f"✅ الترتيب الجديد جاهز - {fmt_size(size)}")
+            finish()
+        elif tool == "rotate":
+            parts = text.rsplit(" ", 1)
+            if len(parts) != 2 or parts[1] not in ("90", "180", "270"):
+                await update.message.reply_text("اكتب الصفحات وبعدها الزاوية 90/180/270 (مثال: 1-3 90):")
+                return True
+            size = pdf_tools.rotate_pages(src, parts[0], int(parts[1]), out)
+            await send_out("rotated.pdf", f"✅ اتدوّر - {fmt_size(size)}")
+            finish()
+        elif tool == "watermark":
+            if len(text) > 40:
+                await update.message.reply_text("نص العلامة طويل أوي (حد أقصى 40 حرف):")
+                return True
+            size = pdf_tools.add_watermark(src, text, out)
+            await send_out("watermarked.pdf", f"✅ العلامة اتحطت - {fmt_size(size)}")
+            finish()
+        elif tool == "lock":
+            if len(text) < 3:
+                await update.message.reply_text("الرمز قصير أوي (3 حروف على الأقل):")
+                return True
+            size = pdf_tools.lock_pdf(src, text.strip(), out)
+            await send_out("locked.pdf", f"🔐 اتقفل بالرمز - {fmt_size(size)}")
+            finish()
+        elif tool == "unlock":
+            try:
+                size = pdf_tools.unlock_pdf(src, text.strip(), out)
+            except ValueError as e:
+                await update.message.reply_text(f"{e} - جرّب تاني:")
+                return True
+            await send_out("unlocked.pdf", f"🔓 اتفتح - {fmt_size(size)}")
+            finish()
+        elif tool == "toimg":
+            pages = pdf_tools.parse_page_spec(text, pdf_tools.page_count(src))[:5]
+            for i in pages:
+                png = src + f"_p{i+1}.png"
+                pdf_tools.page_to_png(src, i, png)
+                with open(png, "rb") as fh:
+                    await update.message.reply_photo(fh, caption=f"صفحة {i+1}")
+            finish()
+        else:
+            return False
+        return True
+    except ValueError as e:
+        await update.message.reply_text(f"{e} - جرّب تاني:")
+        return True
+    except Exception as e:
+        log.warning("param tool %s failed: %s", tool, e)
+        await update.message.reply_text("حصلت مشكلة 😕")
+        finish()
+        return True
+
+
+# ---------- exams ----------
+
+async def show_exams(msg, uid, edit=None):
+    u = user_rec(uid)
+    exams = u.get("exams", [])
+    lines = ["⏳ *امتحاناتي*\n"]
+    today = date.today()
+    if not exams:
+        lines.append("مفيش امتحانات مسجلة لسه. سجل امتحانك والبوت هيفكرك قبله بأسبوع و٣ أيام ويوم 👇")
+    else:
+        for e in sorted(exams, key=lambda x: x["date"]):
+            try:
+                d = datetime.strptime(e["date"], "%Y-%m-%d").date()
+                left = (d - today).days
+                when = "اليوم! 🏆" if left == 0 else (f"فاضل {left} يوم" if left > 0 else "خلص ✅")
+            except ValueError:
+                when = ""
+            lines.append(f"• *{md_escape(e['subject'])}* - {e['date']} ({when})")
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("➕ سجل امتحان", callback_data="ex:add")],
+        [InlineKeyboardButton("🗑 امسح امتحان", callback_data="ex:del")] if exams else [],
+        [InlineKeyboardButton("⬅️ الرئيسية", callback_data="home")],
+    ])
+    text = "\n".join(lines)
+    if edit:
+        await edit.edit_message_text(text, parse_mode="Markdown", reply_markup=kb)
+    else:
+        await msg.reply_text(text, parse_mode="Markdown", reply_markup=kb)
+
+
+async def handle_exam_text(update: Update, uid, text):
+    """Two-step exam registration. Returns True if consumed."""
+    u = user_rec(uid)
+    pend = u.get("pending", {})
+    kind = pend.get("kind", "")
+    if kind == "exam:subject":
+        if len(text) > 60:
+            await update.message.reply_text("اسم المادة طويل أوي 😅 اختصره")
+            return True
+        u["pending"] = {"kind": "exam:date", "subject": text}
+        save_state()
+        await update.message.reply_text(
+            "تمام 👌 دلوقتي اكتب تاريخ الامتحان (مثال: 15/12 أو 15 ديسمبر):")
+        return True
+    if kind == "exam:date":
+        try:
+            d = parse_exam_date(text)
+        except ValueError as e:
+            await update.message.reply_text(f"{e} - جرّب تاني:")
+            return True
+        subject = pend.get("subject", "مادة")
+        u.pop("pending", None)
+        exams = u.setdefault("exams", [])
+        exams.append({"subject": subject, "date": d.isoformat()})
+        save_state()
+        left = (d - date.today()).days
+        await update.message.reply_text(
+            f"اتسجل ✅ *{md_escape(subject)}* يوم {d.isoformat()} (فاضل {left} يوم)\n"
+            f"هفتكرك قبلها بأسبوع و٣ أيام ويوم، ويومها الصبح 🔔",
+            parse_mode="Markdown")
+        await show_exams(update.message, uid)
+        return True
+    return False
+
+
+async def summarize_pages_flow(update, uid, cid, text):
+    course = course_by_id(cid)
+    pages_avail = sorted({d["page"] for d in ENGINE.docs if d["course"] == cid})
+    if not pages_avail:
+        return
+    try:
+        wanted = pdf_tools.parse_page_spec(text, pages_avail[-1])
+    except ValueError as e:
+        await update.message.reply_text(f"{e} - جرّب تاني (مثال: 10-15):")
+        return
+    wanted = [p for p in wanted if p in set(pages_avail)][:8]
+    if not wanted:
+        await update.message.reply_text("الصفحات دي مش في الفهرس 😕")
+        return
+    if not llm_quota_ok(uid):
+        await update.message.reply_text(f"وصلت للحد اليومي ({DAILY_LLM_LIMIT}) 🙏")
+        u.pop("pending", None)
+        save_state()
+        return
+    u.pop("pending", None)
+    save_state()
+    thinking = await update.message.reply_text(f"بلخص {len(wanted)} صفحة… ⏳")
+    page_texts = {}
+    for d in ENGINE.docs:
+        if d["course"] == cid and d["page"] in wanted:
+            page_texts.setdefault(d["page"], []).append(d["text"])
+    joined = "\n\n".join(f"[صفحة {p}]\n" + " ".join(page_texts[p]) for p in wanted)
+    try:
+        out = llm.summarize_pages(joined, course["name"], CFG)
+        llm_quota_bump(uid)
+        save_state()
+        await thinking.delete()
+        await send_long(update.message, out)
+    except Exception as e:
+        log.warning("summarize failed: %s", e)
+        await thinking.delete()
+        await update.message.reply_text("حصلت مشكلة 😕 جرّب تاني.")
+
+
+async def make_study_plan(msg, cid, uid, days, exam_subject, thinking=None):
+    course = course_by_id(cid)
+    chunks = pick_quiz_chunks(cid, n=10)
+    overview = "\n".join(d["text"][:400] for d in chunks[:10])
+    try:
+        plan = llm.study_plan(course["name"], days, exam_subject, overview, CFG)
+        llm_quota_bump(uid)
+        save_state()
+        if thinking:
+            await thinking.delete()
+        await send_long(msg, plan)
+    except Exception as e:
+        log.warning("study plan failed: %s", e)
+        if thinking:
+            await thinking.delete()
+        await msg.reply_text("حصلت مشكلة 😕 جرّب تاني.")
+
+
+async def make_printable_quiz(msg, cid, uid):
+    course = course_by_id(cid)
+    chunks = pick_quiz_chunks(cid, n=14)
+    questions = []
+    if llm.available(CFG) and llm_quota_ok(uid):
+        try:
+            questions = llm.make_quiz(chunks, course["name"], CFG, n=10)
+            if questions:
+                llm_quota_bump(uid)
+        except Exception as e:
+            log.warning("printable quiz llm failed: %s", e)
+    if not questions:
+        questions = quiz_engine.generate_quiz(chunks, n=10)
+    if not questions:
+        await msg.reply_text("مش قادر أطلّع كويز دلوقتي 😕")
+        return
+    try:
+        import fitz
+        doc = fitz.open()
+
+        def shape(s):
+            try:
+                import arabic_reshaper
+                from bidi.algorithm import get_display
+                return get_display(arabic_reshaper.reshape(s))
+            except ImportError:
+                return s
+
+        page = doc.new_page()
+        y = 60
+
+        def new_page_if_needed(h=24):
+            nonlocal page, y
+            if y > 770:
+                page = doc.new_page()
+                y = 60
+
+        page.insert_text((60, y), shape(f"LUM Nursing - كويز {course['name']}"),
+                         fontsize=14); y += 30
+        letters = "ABCD"
+        for i, qq in enumerate(questions, 1):
+            new_page_if_needed(90)
+            for line in str(qq["q"])[:200].split("\n"):
+                page.insert_text((60, y), shape(f"{i}. {line[:90]}"), fontsize=11); y += 16
+            for j, opt in enumerate(qq["options"]):
+                page.insert_text((75, y), shape(f"{letters[j]}) {str(opt)[:80]}"),
+                                 fontsize=10); y += 14
+            y += 8
+        page = doc.new_page(); y = 60
+        page.insert_text((60, y), shape("مفتاح الإجابات"), fontsize=13); y += 25
+        for i, qq in enumerate(questions, 1):
+            new_page_if_needed()
+            pg = f" (ص {qq['page']})" if qq.get("page") else ""
+            page.insert_text((60, y),
+                             shape(f"{i}. {letters[qq['answer']]}{pg} - {str(qq.get('explain',''))[:60]}"),
+                             fontsize=10); y += 15
+        out = os.path.join(TMP_DIR, f"quiz_{cid}.pdf")
+        doc.save(out)
+        doc.close()
+        with open(out, "rb") as fh:
+            await msg.reply_document(
+                fh, filename=f"quiz-{course['name'][:20]}.pdf",
+                caption=f"🖨 كويز للطباعة - {len(questions)} سؤال + مفتاح الإجابات في الآخر")
+    except Exception as e:
+        log.warning("printable quiz build failed: %s", e)
+        await msg.reply_text("حصلت مشكلة في بناء الـ PDF 😕")
+
+
+async def exam_reminder_job(ctx):
+    """Daily 9 AM Cairo: remind at 7/3/1/0 days before each registered exam."""
+    today = date.today()
+    changed = False
+    for uid_str, u in list(STATE.get("users", {}).items()):
+        for ex in u.get("exams", []):
+            try:
+                d = datetime.strptime(ex["date"], "%Y-%m-%d").date()
+            except (ValueError, KeyError):
+                continue
+            left = (d - today).days
+            if left in (7, 3, 1, 0) and ex.get("last_rem") != today.isoformat():
+                try:
+                    await ctx.bot.send_message(
+                        int(uid_str),
+                        reminder_text(ex["subject"], left, ex["date"]),
+                        parse_mode="Markdown")
+                    ex["last_rem"] = today.isoformat()
+                    changed = True
+                except Exception as e:
+                    log.warning("exam reminder to %s failed: %s", uid_str, e)
+    if changed:
+        save_state()
+
+
+
+# ---------- per-student memory (adaptive AI) ----------
+
+def profile_for(u, cid):
+    """Per-course learning profile for one student."""
+    return u.setdefault("profile", {}).setdefault(cid, {
+        "asked": 0, "quizzes": 0, "q_right": 0, "q_total": 0, "mistakes": []})
+
+
+def student_ctx(u, cid, course_name):
+    """Arabic profile block injected into AI prompts so they adapt to the student."""
+    p = (u.get("profile") or {}).get(cid)
+    if not p or (p["asked"] == 0 and p["q_total"] == 0):
+        return ""
+    lines = ["", "ملف الطالب ده عندك (اتعامل معاه بشكل شخصي مش عام):"]
+    if p["q_total"]:
+        pct = round(100 * p["q_right"] / p["q_total"])
+        level = ("ممتاز" if pct >= 85 else "كويس" if pct >= 70 else
+                 "متوسط" if pct >= 50 else "لسه بيعاني")
+        lines.append(f"- مستواه في المادة دي: {level} ({pct}% صح في {p['q_total']} سؤال كويز).")
+        if pct < 50:
+            lines.append("- اشرحله من الأساسيات وبأمثلة بسيطة، متفترضش إنه فاهم.")
+        elif pct >= 85:
+            lines.append("- مستواه عالي، ممكن تديله تفاصيل أعمق ونقط متقدمة.")
+    if p["mistakes"]:
+        recent = " | ".join(p["mistakes"][-3:])
+        lines.append(f"- غلط قبل كده في: {recent} - لو السؤال قريب منهم، ركّز على توضيحهم.")
+        lines.append("- لو بتعمله كويز: ضمّن أسئلة بتختبر نقاط ضعفه دي بصيغ جديدة.")
+    return "\n".join(lines) + "\n"
+
+
+def record_quiz_result(u, cid, quiz):
+    """Store quiz outcome + wrong-answer stems into the student profile."""
+    p = profile_for(u, cid)
+    p["quizzes"] += 1
+    p["q_total"] += len(quiz["questions"])
+    p["q_right"] += quiz["score"]
+    for i, qq in enumerate(quiz["questions"]):
+        if i in quiz.get("wrong", []):
+            stem = str(qq["q"])[:80]
+            if stem not in p["mistakes"]:
+                p["mistakes"].append(stem)
+    p["mistakes"] = p["mistakes"][-10:]
+
+# ---------- flashcards ----------
+
+async def start_flash(msg, cid, uid):
+    course = course_by_id(cid)
+    chunks = pick_quiz_chunks(cid, n=12 if (llm.available(CFG) and llm_quota_ok(uid)) else 26)
+    if not chunks:
+        await msg.reply_text("الملف ده مش مفهرس 😕")
+        return
+    cards = []
+    if llm.available(CFG) and llm_quota_ok(uid):
+        try:
+            cards = llm.make_flashcards(chunks, course["name"], CFG, n=8)
+            if cards:
+                llm_quota_bump(uid)
+        except Exception as e:
+            log.warning("gemini flashcards failed: %s", e)
+    if not cards:
+        cards = quiz_engine.generate_flashcards(chunks, n=8)
+    if not cards:
+        await msg.reply_text("مش قادر أطلّع كروت من الجزء ده 😕 جرّب تاني.")
+        return
+    u = user_rec(uid)
+    u["flash"] = {"course": cid, "cards": cards, "idx": 0, "known": 0}
+    save_state()
+    await msg.reply_text(f"🃏 فلاش كاردز *{md_escape(course['name'])}* - {len(cards)} كارت. اقلب وراجع!",
+                         parse_mode="Markdown")
+    await send_next_flash(msg, uid)
+
+
+async def send_next_flash(msg, uid):
+    u = user_rec(uid)
+    fl = u.get("flash")
+    if not fl:
+        return
+    i, cards = fl["idx"], fl["cards"]
+    if i >= len(cards):
+        known, total = fl["known"], len(cards)
+        pct = known / total * 100 if total else 0
+        verdict = ("مستواك ممتاز في الجزء ده 🏆" if pct >= 80 else
+                   "كويس، راجع اللي وقف معاك مرة تانية 👏" if pct >= 50 else
+                   "الجزء ده محتاج مذاكرة مش بس مراجعة 📖 اسألني فيه")
+        await msg.reply_text(f"خلصت الكروت ✅\nعارف: *{known}/{total}*\n{verdict}",
+                             parse_mode="Markdown")
+        u.pop("flash", None)
+        save_state()
+        return
+    card = cards[i]
+    await msg.reply_text(
+        f"🃏 كارت {i+1}/{len(cards)}\n\n*{md_escape(card['front'])}*\n\n_فكر في الإجابة الأول…_",
+        parse_mode="Markdown",
+        reply_markup=InlineKeyboardMarkup(
+            [[InlineKeyboardButton("👁 أظهر الإجابة", callback_data="fc:show")]]))
+
+
+# ---------- voice ----------
+
+async def on_voice(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    u = user_rec(uid)
+    if not GEMINI_KEY:
+        await update.message.reply_text(
+            "ميزة الأسئلة بالصوت محتاجة مفتاح Gemini المجاني - لسه مش متوصلة 🎙\n"
+            "اكتب سؤالك دلوقتي وهجاوبك عادي.")
+        return
+    thinking = await update.message.reply_text("بسمعك… 🎧")
+    try:
+        f = await update.message.voice.get_file()
+        data = await f.download_as_bytearray()
+        text = llm.transcribe_audio(bytes(data), GEMINI_KEY)
+    except Exception as e:
+        log.warning("transcription failed: %s", e)
+        await thinking.edit_text("مش سامعك كويس 😅 ابعت الفويس تاني أو اكتب سؤالك.")
+        return
+    await thinking.edit_text(f"🎙 سمعتك بتقول: «{text[:300]}»")
+    await answer_flow(update.message, uid, text)
+
+
+async def answer_flow(msg, uid, text):
+    """Shared Q&A flow for typed and voice questions."""
+    u = user_rec(uid)
+    pend = u.get("pending") or {}
+
+    if pend.get("kind") == "ai":
+        if not llm_quota_ok(uid):
+            await msg.reply_text(
+                f"وصلت للحد اليومي ({DAILY_LLM_LIMIT} سؤال) عشان الخدمة المجانية تفضل شغالة للكل 🙏 بكرة يوم جديد!")
+            return
+        thinking = await msg.reply_text("بفكر… 🤖")
+        try:
+            ans = llm.ai_chat(text, CFG)
+            llm_quota_bump(uid)
+            STATE["stats"]["ai"] = STATE["stats"].get("ai", 0) + 1
+            save_state()
+            await thinking.delete()
+            await send_long(msg, ans)
+        except Exception as e:
+            log.warning("ai chat failed: %s", e)
+            await thinking.delete()
+            await msg.reply_text("حصلت مشكلة مؤقتة 😕 جرّب تاني.")
+        return
+
+    cid = u.get("course")
+    if not cid or not course_by_id(cid):
+        await msg.reply_text("اختار ملف من القائمة الأول واسأل براحتك 👇",
+                             reply_markup=home_keyboard())
+        return
+    if not any(d["course"] == cid for d in ENGINE.docs):
+        await msg.reply_text("الملف ده مش مفهرس للمذاكرة 😕")
+        return
+
+    course = course_by_id(cid)
+    STATE["stats"]["questions"] = STATE["stats"].get("questions", 0) + 1
+    save_state()
+
+    query = expand_query(text)
+    hits = ENGINE.search(query, course=cid, top_k=5)
+    if not hits and query != text:
+        hits = ENGINE.search(text, course=cid, top_k=5)
+    if not hits:
+        await msg.reply_text(
+            "مش لاقي إجابة كويسة في الملف 🤔 جرّب تصيغ السؤال بطريقة تانية أو بمصطلح إنجليزي.")
+        return
+
+    thinking = await msg.reply_text("بدوّر في الملف… 📖")
+
+    if llm.available(CFG) and llm_quota_ok(uid):
+        try:
+            profile_for(u, cid)["asked"] += 1
+            ans = llm.answer_question(text, hits, course["name"], CFG,
+                                      student_ctx=student_ctx(u, cid, course["name"]))
+            llm_quota_bump(uid)
+            u["last_qa"] = {"q": text, "a": ans[:2000]}
+            save_state()
+            await thinking.delete()
+            await send_long(msg, ans, reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("🧒 اشرحها أبسط", callback_data="simpler")]]))
+            return
+        except Exception as e:
+            log.warning("gemini answer failed: %s", e)
+
+    await thinking.delete()
+    formatted = format_passage_answer(hits, course)
+    u["last_qa"] = {"q": text, "a": " ".join(h["text"][:600] for h in hits[:2])}
+    save_state()
+    await send_long(msg, formatted, parse_mode="Markdown",
+                    reply_markup=InlineKeyboardMarkup(
+                        [[InlineKeyboardButton("🧒 اشرحها أبسط", callback_data="simpler")]]))
+
+
+async def on_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    u = user_rec(uid)
+    pend = u.get("pending") or {}
+    if pend.get("kind") != "tool:img2pdf":
+        return
+    photo = update.message.photo[-1]
+    local = os.path.join(TMP_DIR, f"u{uid}_{int(time.time()*1000)}.jpg")
+    await (await photo.get_file()).download_to_drive(local)
+    pend.setdefault("files", []).append(local)
+    save_state()
+    await update.message.reply_text(
+        f"وصلت الصورة رقم {len(pend['files'])} ✅ ابعت اللي بعدها أو دوس «تم ✅ حوّل».")
+
+
+# ---------- documents ----------
+
+async def on_document(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    u = user_rec(uid)
+    pend = u.get("pending") or {}
+    kind = pend.get("kind", "")
+    doc = update.message.document
+    if not doc:
+        return
+    if kind == "lib:upload":
+        await handle_library_upload(update, ctx, uid, doc)
+        return
+    if kind.startswith("toolparam:"):
+        await update.message.reply_text("أنا مستني إدخال نص مش ملف 😄 (أو /cancel)")
+        return
+    if kind.startswith("tool:"):
+        await handle_tool_document(update, uid, doc)
+        return
+    await update.message.reply_text(
+        "عايز تعمل إيه بالملف ده؟",
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("🛠 أدوات PDF", callback_data="tools"),
+             InlineKeyboardButton("📂 ارفعه للمكتبة", callback_data="lib:up")],
+        ]))
+
+
+# ---------- text (AI / questions / ranges) ----------
+
+async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    u = user_rec(uid)
+    text = (update.message.text or "").strip()
+    if not text:
+        return
+
+    pend = u.get("pending") or {}
+    pkind = pend.get("kind", "")
+
+    if pkind.startswith("toolparam:") or pkind.endswith(":range"):
+        if await handle_range_text(update, uid, text):
+            return
+    if pkind.startswith("exam:"):
+        if await handle_exam_text(update, uid, text):
+            return
+    if pkind.startswith("tr:"):
+        mode = pkind.split(":")[1]
+        thinking = await update.message.reply_text("بترجم… 🌐")
+        try:
+            if mode in tr_mod.AI_MODES:
+                if not llm_quota_ok(uid):
+                    await thinking.delete()
+                    await update.message.reply_text(
+                        f"وصلت للحد اليومي ({DAILY_LLM_LIMIT}) لأوضاع الـ AI 🙏 الترجمة السريعة مجانية من غير حد.")
+                    return
+                out = tr_mod.ai_translate(text, mode, CFG)
+                llm_quota_bump(uid)
+                save_state()
+            else:
+                out = tr_mod.google_translate(text, tr_mod.target_lang(text))
+            await thinking.delete()
+            await send_long(update.message, "🌐 الترجمة:\n\n" + out)
+        except Exception as e:
+            log.warning("translate failed: %s", e)
+            await thinking.delete()
+            await update.message.reply_text("الترجمة فشلت 😕 جرّب تاني.")
+        return
+    if pkind.startswith("sum:"):
+        cid = pkind.split(":", 1)[1]
+        await summarize_pages_flow(update, uid, cid, text)
+        return
+    if pkind.startswith("plan:"):
+        cid = pkind.split(":", 1)[1]
+        if not text.strip().isdigit() or not (1 <= int(text.strip()) <= 90):
+            await update.message.reply_text("اكتب عدد الأيام رقم (1-90):")
+            return
+        u.pop("pending", None)
+        save_state()
+        thinking = await update.message.reply_text("برسم الخطة… ⏳")
+        await make_study_plan(update.message, cid, uid, int(text.strip()), None, thinking)
+        return
+
+    await answer_flow(update.message, uid, text)
+
+
+# ---------- quiz ----------
+
+async def start_quiz(msg, cid, uid):
+    course = course_by_id(cid)
+    chunks = pick_quiz_chunks(cid, n=12 if (llm.available(CFG) and llm_quota_ok(uid)) else 26)
+    if not chunks:
+        await msg.reply_text("الملف ده مش مفهرس 😕")
+        return
+    questions = []
+
+    if llm.available(CFG) and llm_quota_ok(uid):
+        try:
+            u0 = user_rec(uid)
+            questions = llm.make_quiz(chunks, course["name"], CFG, n=5,
+                                      student_ctx=student_ctx(u0, cid, course["name"]))
+            if questions:
+                llm_quota_bump(uid)
+        except Exception as e:
+            log.warning("gemini quiz failed: %s", e)
+
+    if not questions:
+        questions = quiz_engine.generate_quiz(chunks, n=5)
+
+    if not questions:
+        await msg.reply_text("مش قادر أطلّع كويز كويس من الجزء ده 😕 جرّب تاني.")
+        return
+
+    u = user_rec(uid)
+    u["quiz"] = {"course": cid, "questions": questions, "idx": 0, "score": 0}
+    STATE["stats"]["quizzes"] = STATE["stats"].get("quizzes", 0) + 1
+    save_state()
+    await msg.reply_text(
+        f"📝 كويز *{md_escape(course['name'])}* - {len(questions)} أسئلة. بالتوفيق! 💪",
+        parse_mode="Markdown")
+    await send_next_quiz_question(msg, uid)
+
+
+async def send_next_quiz_question(msg, uid):
+    u = user_rec(uid)
+    quiz = u.get("quiz")
+    if not quiz:
+        return
+    i = quiz["idx"]
+    questions = quiz["questions"]
+    if i >= len(questions):
+        score = quiz["score"]
+        total = len(questions)
+        verdict = ("ممتاز يا دكتور! 🏆" if score == total else
+                   "كويس جدًا 👏" if score >= total * 0.7 else
+                   "ماشي، بس راجع اللي غلطت فيه 📖" if score >= total / 2 else
+                   "محتاج مراجعة يا بطل، اسألني في اللي وقف معاك 💪")
+        await msg.reply_text(f"خلص الكويز ✅\nنتيجتك: *{score}/{total}*\n{verdict}",
+                             parse_mode="Markdown")
+        record_quiz_result(u, quiz["course"], quiz)
+        u.pop("quiz", None)
+        save_state()
+        return
+    qq = questions[i]
+    head = f"سؤال {i+1}/{len(questions)}"
+    if qq.get("page"):
+        head += f" (من حوالي صفحة {qq['page']})"
+    await msg.reply_text(f"*{md_escape(head)}*\n\n{md_escape(str(qq['q']))}",
+                         parse_mode="Markdown",
+                         reply_markup=quiz_options_keyboard(i, qq["options"]))
+
+
+async def handle_quiz_answer(qmsg, uid, qidx, opt):
+    u = user_rec(uid)
+    quiz = u.get("quiz")
+    if not quiz or qidx != quiz["idx"]:
+        try:
+            await qmsg.edit_message_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+        return
+    question = quiz["questions"][qidx]
+    correct = question["answer"]
+    chosen_letter = "ABCD"[opt]
+    correct_letter = "ABCD"[correct]
+    if opt == correct:
+        quiz["score"] += 1
+        head = f"✅ صح يا بطل! ({chosen_letter})"
+    else:
+        quiz.setdefault("wrong", []).append(qidx)
+        head = f"❌ غلط - الصح: ({correct_letter}) {md_escape(str(question['options'][correct])[:120])}"
+    explain = question.get("explain", "")
+    page = question.get("page", 0)
+    body = f"{head}\n\n💡 {md_escape(str(explain)[:600])}"
+    if page:
+        body += f"\n📄 راجع صفحة {page}"
+    quiz["idx"] += 1
+    save_state()
+    await qmsg.edit_message_text(f"{md_escape(str(question['q'])[:400])}\n\n{body}")
+    await send_next_quiz_question(qmsg.message, uid)
+
+
+# ---------- main ----------
+
+def main():
+    token = os.environ.get("BOT_TOKEN") or CFG.get("bot_token") or ""
+    if not token or token.startswith("PUT_"):
+        raise SystemExit("حط توكن البوت في config.json أو في متغير البيئة BOT_TOKEN")
+    app = Application.builder().token(token).build()
+    app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("help", cmd_help))
+    app.add_handler(CommandHandler("quiz", cmd_quiz))
+    app.add_handler(CommandHandler("cancel", cmd_cancel))
+    app.add_handler(CommandHandler("admin", cmd_admin))
+    app.add_handler(CommandHandler("stats", cmd_stats))
+    app.add_handler(CommandHandler("reload", cmd_reload))
+    app.add_handler(CallbackQueryHandler(on_button))
+    app.add_handler(MessageHandler(filters.VOICE & ~filters.COMMAND, on_voice))
+    app.add_handler(MessageHandler(filters.PHOTO & ~filters.COMMAND, on_photo))
+    app.add_handler(MessageHandler(filters.Document.ALL & ~filters.COMMAND, on_document))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
+    app.add_handler(MessageHandler(filters.ALL & ~filters.StatusUpdate.ALL,
+                                   _heartbeat), group=100)
+    app.add_handler(CallbackQueryHandler(_heartbeat), group=100)
+    if app.job_queue:
+        app.job_queue.run_daily(exam_reminder_job, time=dtime(9, 0, tzinfo=CAIRO))
+        app.job_queue.run_repeating(hf_backup_job, interval=600, first=120)
+        log.info("exam reminder job scheduled (9:00 Cairo) + hf backup every 10 min")
+    else:
+        log.warning("job_queue unavailable - exam reminders off (install job-queue extra)")
+    log.info("LUM Nursing bot starting (ai_provider=%s keyed=%s, chunks=%s)",
+             llm.get_provider(CFG), llm.available(CFG), len(ENGINE.docs))
+    start_health_server()
+    app.run_polling(drop_pending_updates=True)
+
+
+if __name__ == "__main__":
+    main()
