@@ -334,6 +334,88 @@ def fmt_size(n):
 
 # ---------- keyboards ----------
 
+CONV_MAX_MSGS = 8          # memory cap per conversation (limited, useful memory)
+CONV_MAX_KEEP = 12         # conversations kept per user (saved ones never dropped by pruning)
+
+
+def get_convs(u):
+    return u.setdefault("convs", {})
+
+
+def conv_ctx_label(cv):
+    t = cv.get("ctx", {}).get("type", "general")
+    if t == "course":
+        c = course_by_id(cv["ctx"].get("cid"))
+        return f"داخل مادة: {c['name']}" if c else "داخل مادة (اتحذفت)"
+    return "محادثة عامة"
+
+
+def conv_prune(u):
+    convs = get_convs(u)
+    if len(convs) <= CONV_MAX_KEEP:
+        return
+    saved = {k: v for k, v in convs.items() if v.get("saved")}
+    rest = sorted((v for k, v in convs.items() if not v.get("saved")),
+                  key=lambda v: v.get("updated", 0), reverse=True)
+    keep = dict(saved)
+    for v in rest[:max(0, CONV_MAX_KEEP - len(saved))]:
+        keep[v["id"]] = v
+    u["convs"] = keep
+    cur = u.get("current_conv")
+    if cur and cur not in keep:
+        u["current_conv"] = None
+        if u.get("pending", {}).get("kind") == "conv":
+            u["pending"] = None
+
+
+def conv_new(u, ctx_type, cid=None):
+    cv = {"id": hashlib.sha1(f"{time.time()}{random.random()}".encode()).hexdigest()[:8],
+          "title": "", "saved": False, "msgs": [],
+          "ctx": {"type": ctx_type, "cid": cid}, "updated": time.time()}
+    get_convs(u)[cv["id"]] = cv
+    u["current_conv"] = cv["id"]
+    conv_prune(u)
+    return cv
+
+
+def conv_title(cv):
+    if cv.get("title"):
+        return cv["title"]
+    first = next((m["text"] for m in cv.get("msgs", []) if m["role"] == "user"), "")
+    return (first[:28] + "…") if len(first) > 28 else (first or "محادثة جديدة")
+
+
+def convs_text_kb(u):
+    convs = sorted(get_convs(u).values(), key=lambda v: v.get("updated", 0), reverse=True)
+    rows = [[InlineKeyboardButton("➕ محادثة عامة جديدة", callback_data="cv:n:g")]]
+    if u.get("course") and course_by_id(u["course"]):
+        rows.append([InlineKeyboardButton("➕ محادثة في المادة الحالية", callback_data="cv:n:c")])
+    for cv in convs[:5]:
+        star = "⭐ " if cv.get("saved") else ""
+        rows.append([InlineKeyboardButton(
+            f"{star}📂 {conv_title(cv)[:36]} ({len(cv.get('msgs', [])) // 2})",
+            callback_data=f"cv:o:{cv['id']}")])
+    rows.append([InlineKeyboardButton("⬅️ الرئيسية", callback_data="home")])
+    txt = "💬 *محادثاتك مع دكتور المادة*\nافتح محادثة تكمّلها أو ابدأ واحدة جديدة."
+    return txt, InlineKeyboardMarkup(rows)
+
+
+def conv_open_text_kb(u, cv):
+    last = ""
+    for m in cv.get("msgs", [])[-2:]:
+        who = "👤 إنت" if m["role"] == "user" else "👨‍🏫 دكتور المادة"
+        last += f"{who}: {m['text'][:200]}\n\n"
+    txt = (f"💬 *{md_escape(conv_title(cv))}*\n📌 {md_escape(conv_ctx_label(cv))}\n\n"
+           f"{last}اكتب رسالتك دلوقتي… واكتب /cancel لما تخلص.")
+    save_lbl = "📌 إلغاء الحفظ" if cv.get("saved") else "💾 حفظ المحادثة"
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("✏️ إعادة تسمية", callback_data=f"cv:r:{cv['id']}"),
+         InlineKeyboardButton(save_lbl, callback_data=f"cv:s:{cv['id']}")],
+        [InlineKeyboardButton("🗑 حذف المحادثة", callback_data=f"cv:d:{cv['id']}")],
+        [InlineKeyboardButton("⬅️ كل المحادثات", callback_data="cv:l")]])
+    return txt, kb
+
+
 def home_keyboard():
     rows = []
     for c in all_courses()[:22]:
@@ -344,7 +426,7 @@ def home_keyboard():
     rows.append([InlineKeyboardButton("⏳ امتحاناتي", callback_data="exams"),
                  InlineKeyboardButton("🃏 فلاش كاردز", callback_data="flash")])
     rows.append([InlineKeyboardButton("🌐 ترجمة", callback_data="tr"),
-                 InlineKeyboardButton("🤖 ذكاء اصطناعي", callback_data="ai")])
+                 InlineKeyboardButton("💬 محادثات AI", callback_data="ai")])
     rows.append([InlineKeyboardButton("⚙️ إعداداتي", callback_data="settings")])
     return InlineKeyboardMarkup(rows)
 
@@ -702,7 +784,7 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await send_next_flash(q.message, uid)
         return
 
-    if data == "ai":
+    if data in ("ai", "cv:l"):
         if not llm.available(CFG):
             await q.edit_message_text(
                 "🤖 قسم الذكاء الاصطناعي لسه مش متفعل - جاري توصيل المفتاح المجاني.\n"
@@ -710,10 +792,52 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 reply_markup=InlineKeyboardMarkup(
                     [[InlineKeyboardButton("⬅️ الرئيسية", callback_data="home")]]))
             return
-        u["pending"] = {"kind": "ai"}
+        txt, kb = convs_text_kb(u)
+        await q.edit_message_text(txt, parse_mode="Markdown", reply_markup=kb)
+        return
+
+    if data.startswith("cv:n:"):
+        ctx_type = "course" if data == "cv:n:c" and u.get("course") and course_by_id(u["course"]) else "general"
+        cv = conv_new(u, ctx_type, u.get("course") if ctx_type == "course" else None)
+        u["pending"] = {"kind": "conv", "id": cv["id"]}
         save_state()
-        await q.edit_message_text(
-            "🤖 اسأل أي حاجة - ملخص، شرح، ترجمة، سؤال عام… واكتب /cancel لما تخلص.")
+        txt, kb = conv_open_text_kb(u, cv)
+        await q.edit_message_text(txt, parse_mode="Markdown", reply_markup=kb)
+        return
+
+    if data.startswith(("cv:o:", "cv:r:", "cv:d:", "cv:s:")):
+        act, cvid = data[3], data[5:]
+        cv = get_convs(u).get(cvid)
+        if not cv:
+            await q.edit_message_text("المحادثة دي مش موجودة 😕",
+                                      reply_markup=InlineKeyboardMarkup(
+                                          [[InlineKeyboardButton("⬅️ المحادثات", callback_data="cv:l")]]))
+            return
+        if act == "o":
+            u["current_conv"] = cvid
+            u["pending"] = {"kind": "conv", "id": cvid}
+            save_state()
+            txt, kb = conv_open_text_kb(u, cv)
+            await q.edit_message_text(txt, parse_mode="Markdown", reply_markup=kb)
+        elif act == "r":
+            u["pending"] = {"kind": "conv_rename", "id": cvid}
+            save_state()
+            await q.edit_message_text("✏️ ابعت الاسم الجديد للمحادثة (أو /cancel):")
+        elif act == "s":
+            cv["saved"] = not cv.get("saved")
+            save_state()
+            txt, kb = conv_open_text_kb(u, cv)
+            await q.edit_message_text(txt, parse_mode="Markdown", reply_markup=kb)
+        elif act == "d":
+            get_convs(u).pop(cvid, None)
+            if u.get("current_conv") == cvid:
+                u["current_conv"] = None
+            if u.get("pending", {}).get("id") == cvid:
+                u["pending"] = None
+            save_state()
+            txt, kb = convs_text_kb(u)
+            await q.edit_message_text("🗑 اتحذفت المحادثة.\n\n" + txt, parse_mode="Markdown",
+                                      reply_markup=kb)
         return
 
     if data.startswith("c:"):
@@ -2220,6 +2344,47 @@ async def answer_flow(msg, uid, text):
             save_state()
             await thinking.delete()
             await msg.reply_text("حصلت مشكلة 😕 جرّب تاني.")
+        return
+
+    if pend.get("kind") == "conv_rename":
+        cv = get_convs(u).get(pend.get("id"))
+        u["pending"] = {"kind": "conv", "id": pend.get("id")} if cv else None
+        if not cv:
+            save_state()
+            await msg.reply_text("المحادثة مش موجودة 😕")
+            return
+        cv["title"] = text[:40]
+        save_state()
+        await msg.reply_text(f"✏️ اتسمت: {cv['title']}")
+        return
+
+    if pend.get("kind") == "conv":
+        cv = get_convs(u).get(pend.get("id"))
+        if not cv:
+            u["pending"] = None
+            save_state()
+            await msg.reply_text("المحادثة مش موجودة 😕", reply_markup=home_keyboard())
+            return
+        if not llm_quota_ok(uid):
+            await msg.reply_text(
+                f"وصلت للحد اليومي ({DAILY_LLM_LIMIT} سؤال) عشان الخدمة المجانية تفضل شغالة للكل 🙏 بكرة يوم جديد!")
+            return
+        thinking = await msg.reply_text("بفكر… 🤖")
+        try:
+            ans = llm.conv_chat(text, cv.get("msgs", []), conv_ctx_label(cv), CFG)
+            llm_quota_bump(uid)
+            cv["msgs"].append({"role": "user", "text": text[:600]})
+            cv["msgs"].append({"role": "assistant", "text": ans[:1200]})
+            cv["msgs"] = cv["msgs"][-CONV_MAX_MSGS:]
+            cv["updated"] = time.time()
+            STATE["stats"]["ai"] = STATE["stats"].get("ai", 0) + 1
+            save_state()
+            await thinking.delete()
+            await send_long(msg, ans)
+        except Exception as e:
+            log.warning("conv chat failed: %s", e)
+            await thinking.delete()
+            await msg.reply_text("حصلت مشكلة مؤقتة 😕 جرّب تاني.")
         return
 
     if pend.get("kind") == "ai":

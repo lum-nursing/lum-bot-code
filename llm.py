@@ -154,6 +154,30 @@ def ai_chat(question, cfg):
     return _call(prompt, cfg)
 
 
+def conv_chat(question, history, ctx_label, cfg):
+    """Free-chat mode with limited conversation memory.
+    history: list of {'role': 'user'|'assistant', 'text': str} (already capped).
+    ctx_label: Arabic label of the conversation context (e.g. general / course name)."""
+    hist_lines = []
+    for m in history[-8:]:
+        who = "الطالب" if m.get("role") == "user" else "دكتور المادة"
+        hist_lines.append(f"{who}: {m.get('text', '')[:600]}")
+    hist = "\n".join(hist_lines) if hist_lines else "(لا يوجد كلام سابق في المحادثة دي)"
+    prompt = f"""{PERSONA}
+ده وضع محادثة حرة بينك وبين الطالب. سياق المحادثة: {ctx_label}.
+كمّل النقاش بشكل طبيعي: لو الطالب طلب تبسيط بسّط، لو طلب مثال ادي مثال،
+لو غيّر الموضوع اتبعه، ولو سأل عن شرح سابق رجّعه. خلّي إجابتك مركزة ومش طويلة
+من غير داعٍ. المصطلحات الطبية تفضل English.
+
+الكلام السابق في المحادثة:
+{hist}
+
+رسالة الطالب دلوقتي: {question}
+
+رد دكتور المادة:"""
+    return _call(prompt, cfg)
+
+
 def explain_simpler(question, answer, cfg):
     prompt = f"""{PERSONA}
 الطالب مش فاهم الإجابة دي كويس. اشرحله نفس المحتوى كأنه طالب في ثانوي: ببساطة شديدة،

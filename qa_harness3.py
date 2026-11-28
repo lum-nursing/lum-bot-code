@@ -567,4 +567,73 @@ def _planflow():
 
 _planflow()
 
+
+def _convchat():
+    print("===== convchat (spec 6: free chat + conversation management) =====")
+    u = bot.user_rec(555555)
+    u["convs"] = {}
+    u["current_conv"] = None
+    u["course"] = None
+    # create conversations
+    cv1 = bot.conv_new(u, "general")
+    check("conv created", cv1["id"] in bot.get_convs(u))
+    check("current set", u["current_conv"] == cv1["id"])
+    check("general label", bot.conv_ctx_label(cv1) == "محادثة عامة")
+    # course ctx label
+    courses = bot.all_courses()
+    if courses:
+        cv2 = bot.conv_new(u, "course", courses[0]["id"])
+        check("course label", "داخل مادة:" in bot.conv_ctx_label(cv2))
+    # auto title from first user msg
+    cv1["msgs"].append({"role": "user", "text": "إيه هو الـ hypertension يا دكتور؟"})
+    check("auto title", "hypertension" in bot.conv_title(cv1))
+    cv1["title"] = "شرح الضغط"
+    check("manual title wins", bot.conv_title(cv1) == "شرح الضغط")
+    # memory cap
+    for i in range(30):
+        cv1["msgs"].append({"role": "user" if i % 2 == 0 else "assistant", "text": f"m{i}"})
+    cv1["msgs"] = cv1["msgs"][-bot.CONV_MAX_MSGS:]
+    check("memory capped", len(cv1["msgs"]) <= bot.CONV_MAX_MSGS)
+    # prune keeps saved, drops oldest unsaved
+    u["convs"] = {}
+    saved_id = None
+    for i in range(bot.CONV_MAX_KEEP + 5):
+        c = bot.conv_new(u, "general")
+        c["updated"] = i
+        if i == 0:
+            c["saved"] = True
+            saved_id = c["id"]
+    bot.conv_prune(u)
+    check("pruned to cap", len(bot.get_convs(u)) <= bot.CONV_MAX_KEEP, str(len(bot.get_convs(u))))
+    check("saved survives prune", saved_id in bot.get_convs(u))
+    # llm.conv_chat builds prompt with history + ctx (monkeypatch _call)
+    seen = {}
+    orig = bot.llm._call
+    bot.llm._call = lambda prompt, cfg, **kw: (seen.update(prompt=prompt) or "رد تجريبي")
+    try:
+        out = bot.llm.conv_chat("سؤال", [{"role": "user", "text": "أهلا"}, {"role": "assistant", "text": "أهلا بيك"}], "محادثة عامة", {})
+        check("conv_chat returns", out == "رد تجريبي")
+        check("prompt has history", "أهلا بيك" in seen["prompt"])
+        check("prompt has ctx", "محادثة عامة" in seen["prompt"])
+        check("prompt has question", "سؤال" in seen["prompt"])
+    finally:
+        bot.llm._call = orig
+    # list/open keyboards render
+    txt, kb = bot.convs_text_kb(bot.user_rec(555555))
+    check("list renders", "محادثاتك" in txt and kb.inline_keyboard)
+    txt2, kb2 = bot.conv_open_text_kb(u, cv1)
+    check("open renders", "اكتب رسالتك" in txt2)
+    flat = [b.callback_data for row in kb2.inline_keyboard for b in row]
+    check("open has mgmt buttons", any(d.startswith("cv:r:") for d in flat)
+          and any(d.startswith("cv:d:") for d in flat) and any(d.startswith("cv:s:") for d in flat))
+    # restore state file
+    u["convs"] = {}
+    u["current_conv"] = None
+    u["pending"] = None
+    bot.save_state()
+    print("===== convchat: done =====")
+
+
+_convchat()
+
 sys.exit(FAIL[0])

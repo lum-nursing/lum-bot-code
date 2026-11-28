@@ -126,6 +126,13 @@ async def run():
     b = FakeBot()
     ctx = FakeCtx(b)
 
+    # isolate: clear any leftover daily LLM quota exhaustion from prior runs
+    bot.STATE.setdefault("llm_usage", {}).pop(str(STUDENT), None)
+    _u0 = bot.user_rec(STUDENT)
+    _u0["llm_day"] = bot.time.strftime("%Y-%m-%d")
+    _u0["llm_used"] = 0
+    bot.save_state()
+
     # --- commands as fresh student ---
     u = FakeUpdate(b, STUDENT, "/start")
     await bot.cmd_start(u, ctx)
